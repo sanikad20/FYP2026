@@ -61,6 +61,22 @@ export async function login(username: string, password: string): Promise<Authent
   return body.user;
 }
 
+export async function adminLogin(username: string, password: string): Promise<AuthenticatedUser> {
+  const response = await fetch(`${API_BASE_URL}/api/auth/admin-login`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+
+  if (!response.ok) {
+    throw new ApiError(await getErrorMessage(response), response.status);
+  }
+
+  const body: { user: AuthenticatedUser } = await response.json();
+  return body.user;
+}
+
 export async function register(
   username: string,
   password: string,
@@ -127,6 +143,13 @@ export interface ExternalLink {
   url: string;
 }
 
+export interface FacultyRecord {
+  name: string;
+  department: string;
+  designation: string;
+  email: string;
+}
+
 export interface ChatResponse {
   reply: string;
   source_file?: string;
@@ -138,6 +161,7 @@ export interface ChatResponse {
   location?: ChatLocation;
   map_action?: CampusMapAction;
   external_link?: ExternalLink;
+  faculty?: FacultyRecord[];
   route?: {
     start: string;
     end: string;

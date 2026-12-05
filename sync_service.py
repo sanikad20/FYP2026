@@ -31,6 +31,17 @@ DEFAULT_SYNC_HOURS = int(os.environ.get("SYNC_INTERVAL_HOURS", 6))
 REQUEST_TIMEOUT_SEC = 10
 RATE_LIMIT_DELAY_SEC = 1.0
 
+VJTI_FACULTY_PAGES: List[Tuple[str, str]] = [
+    ("Computer & IT", "https://vjti.ac.in/computer-it/"),
+    ("Electrical Engineering", "https://vjti.ac.in/electrical-engineering/"),
+    ("Electronics Engineering", "https://vjti.ac.in/electronics-engineering/"),
+    ("Civil & Environmental Engineering", "https://vjti.ac.in/civil-environmental-engineering/"),
+    ("Mechanical Engineering", "https://vjti.ac.in/mechanical-engineering/"),
+    ("Production Engineering", "https://vjti.ac.in/production-engineering/"),
+    ("Structural Engineering", "https://vjti.ac.in/structural-engineering/"),
+    ("Textile Engineering", "https://vjti.ac.in/textile-engineering/"),
+]
+
 
 def is_safe_url(url: str) -> bool:
     """
@@ -68,9 +79,10 @@ class VJTIWebsiteSyncService:
     Automated discovery and ingestion of public VJTI college PDFs.
     """
 
-    def __init__(self, db_connection_factory=None, ingestion_pipeline=None):
+    def __init__(self, db_connection_factory=None, ingestion_pipeline=None, cachemind_instance=None):
         self.get_db_conn = db_connection_factory
         self.ingestion_pipeline = ingestion_pipeline
+        self.cachemind = cachemind_instance
         self.scheduler = BackgroundScheduler(daemon=True)
         self.is_running = False
         self._sync_in_progress = False
@@ -225,6 +237,9 @@ class VJTIWebsiteSyncService:
                 total_updated += res.get("docs_updated", 0)
                 time.sleep(RATE_LIMIT_DELAY_SEC)
 
+            # Sync all structured PostgreSQL tables (faculty, programs, placements, cutoffs)
+            tables_res = self.sync_structured_tables()
+
             # Record overall history
             self._record_history(
                 source_id=None,
@@ -240,6 +255,8 @@ class VJTIWebsiteSyncService:
                 "total_found": total_found,
                 "total_downloaded": total_downloaded,
                 "total_updated": total_updated,
+                "faculty_sync": tables_res.get("faculty"),
+                "tables_sync": tables_res,
                 "details": results,
             }
         except Exception as e:
@@ -477,6 +494,510 @@ class VJTIWebsiteSyncService:
             conn.close()
         except Exception as e:
             print(f"⚠️ Error recording sync history: {e}")
+
+    def sync_faculty_directory(self) -> Dict[str, Any]:
+        """
+        Scrape official VJTI department pages (strictly allowlisted HTTPS URLs)
+        and upsert faculty records into PostgreSQL `faculty`.
+        """
+        import re
+
+        if not self.get_db_conn:
+            return {"status": "skipped", "reason": "No DB connection factory"}
+
+        headers = {
+            "User-Agent": "VJTI-CampusChat-SyncBot/1.0 (+https://vjti.ac.in)",
+        }
+        email_re = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]*vjti\.ac\.in", re.IGNORECASE)
+        discovered: List[Tuple[str, str, str, str]] = []
+        pages_checked = 0
+        errors: List[str] = []
+
+        for dept_name, url in VJTI_FACULTY_PAGES:
+            if not is_safe_url(url):
+                continue
+            try:
+                resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+                if resp.status_code != 200:
+                    errors.append(f"{dept_name}: HTTP {resp.status_code}")
+                    continue
+                pages_checked += 1
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for tr in soup.find_all("tr"):
+                    cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+                    if len(cells) < 4:
+                        continue
+                    row_email = None
+                    email_idx = -1
+                    for idx, cell in enumerate(cells):
+                        m = email_re.search(cell)
+                        if m:
+                            row_email = m.group(0).lower()
+                            email_idx = idx
+                            break
+                    if not row_email or email_idx < 2:
+                        continue
+                    # Typical layout: [SrNo, Name, Designation, Email, ...] or [Name, Designation, Email, ...]
+                    if cells[0].rstrip(".").isdigit() and email_idx >= 3:
+                        raw_name = cells[1].strip()
+                        raw_desig = cells[2].strip()
+                    else:
+                        raw_name = cells[email_idx - 2].strip()
+                        raw_desig = cells[email_idx - 1].strip()
+
+                    if not raw_name or len(raw_name) < 3 or raw_name.lower() in {"name", "sr. no.", "sr no"}:
+                        continue
+                    discovered.append((raw_name[:200], dept_name, (raw_desig or "Faculty")[:200], row_email))
+                time.sleep(0.4)
+            except Exception as exc:
+                errors.append(f"{dept_name}: {exc}")
+
+        if not discovered:
+            return {
+                "status": "no_records",
+                "pages_checked": pages_checked,
+                "inserted": 0,
+                "updated": 0,
+                "errors": errors,
+            }
+
+        inserted = 0
+        updated = 0
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        try:
+            for name, dept, desig, email in discovered:
+                cur.execute("SELECT id, name, department, designation FROM faculty WHERE LOWER(email) = LOWER(%s) LIMIT 1;", (email,))
+                existing = cur.fetchone()
+                if existing:
+                    if existing[1] != name or existing[2] != dept or existing[3] != desig:
+                        cur.execute(
+                            "UPDATE faculty SET name = %s, department = %s, designation = %s WHERE id = %s;",
+                            (name, dept, desig, existing[0]),
+                        )
+                        updated += 1
+                else:
+                    cur.execute(
+                        "INSERT INTO faculty (name, department, designation, email, aliases) VALUES (%s, %s, %s, %s, %s);",
+                        (name, dept, desig, email, name.lower()),
+                    )
+                    inserted += 1
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            errors.append(f"DB error: {exc}")
+        finally:
+            cur.close()
+            conn.close()
+
+        return {
+            "status": "success",
+            "pages_checked": pages_checked,
+            "discovered": len(discovered),
+            "inserted": inserted,
+            "updated": updated,
+            "errors": errors,
+        }
+
+    def sync_programs_directory(self) -> Dict[str, Any]:
+        """
+        Scrape official VJTI UG, PG, and Diploma admission pages and upsert
+        program intake records into PostgreSQL `programs`.
+        """
+        import re
+
+        if not self.get_db_conn:
+            return {"status": "skipped", "reason": "No DB connection factory"}
+
+        pages = [
+            ("Undergraduate", 4, "B.Tech ", "https://vjti.ac.in/undergraduate-admission/"),
+            ("Postgraduate", 2, "M.Tech ", "https://vjti.ac.in/post-graduate-admission/"),
+            ("Diploma", 3, "Diploma in ", "https://vjti.ac.in/diploma-admission/"),
+        ]
+        headers = {"User-Agent": "VJTI-CampusChat-SyncBot/1.0 (+https://vjti.ac.in)"}
+        discovered: List[Tuple[str, str, str, int, int]] = []
+        pages_checked = 0
+        errors: List[str] = []
+
+        for level, duration, prefix, url in pages:
+            if not is_safe_url(url):
+                continue
+            try:
+                resp = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+                if resp.status_code != 200:
+                    errors.append(f"{level}: HTTP {resp.status_code}")
+                    continue
+                pages_checked += 1
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for table in soup.find_all("table"):
+                    rows = table.find_all("tr")
+                    if not rows:
+                        continue
+                    header_cells = [c.get_text(" ", strip=True).lower() for c in rows[0].find_all(["th", "td"])]
+                    if not any("name of the program" in h for h in header_cells):
+                        continue
+                    if not any("intake" in h for h in header_cells):
+                        continue
+                    name_idx = next(i for i, h in enumerate(header_cells) if "name of the program" in h)
+                    intake_idx = next(i for i, h in enumerate(header_cells) if "sanctioned intake" in h and "ciwgc" not in h and "fn" not in h)
+
+                    for tr in rows[1:]:
+                        cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+                        if len(cells) <= max(name_idx, intake_idx):
+                            continue
+                        raw_name = re.sub(r"\s+", " ", cells[name_idx]).strip()
+                        intake_m = re.search(r"\d+", cells[intake_idx])
+                        if not raw_name or not intake_m:
+                            continue
+                        intake = int(intake_m.group(0))
+                        # Preserve M.C.A / MCA without prefixing M.Tech
+                        if level == "Postgraduate" and "mca" in raw_name.lower():
+                            prog_name = raw_name
+                            dept = "Computer"
+                        else:
+                            prog_name = raw_name if raw_name.lower().startswith(("b.tech", "m.tech", "diploma")) else f"{prefix}{raw_name}"
+                            dept = raw_name.split("(")[0].strip()
+                        discovered.append((prog_name[:200], level, dept[:120], intake, duration))
+                time.sleep(0.3)
+            except Exception as exc:
+                errors.append(f"{level}: {exc}")
+
+        if not discovered:
+            return {"status": "no_records", "pages_checked": pages_checked, "inserted": 0, "updated": 0, "errors": errors}
+
+        inserted = 0
+        updated = 0
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        try:
+            for prog_name, level, dept, intake, duration in discovered:
+                cur.execute(
+                    "SELECT id, intake, department, duration_years FROM programs WHERE LOWER(program_name) = LOWER(%s) AND LOWER(level) = LOWER(%s) LIMIT 1;",
+                    (prog_name, level),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    if existing[1] != intake or existing[2] != dept or existing[3] != duration:
+                        cur.execute(
+                            "UPDATE programs SET intake = %s, department = %s, duration_years = %s WHERE id = %s;",
+                            (intake, dept, duration, existing[0]),
+                        )
+                        updated += 1
+                else:
+                    cur.execute(
+                        "INSERT INTO programs (program_name, level, department, intake, duration_years) VALUES (%s, %s, %s, %s, %s);",
+                        (prog_name, level, dept, intake, duration),
+                    )
+                    inserted += 1
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            errors.append(f"DB error: {exc}")
+        finally:
+            cur.close()
+            conn.close()
+
+        return {
+            "status": "success",
+            "pages_checked": pages_checked,
+            "discovered": len(discovered),
+            "inserted": inserted,
+            "updated": updated,
+            "errors": errors,
+        }
+
+    def sync_placements_directory(self) -> Dict[str, Any]:
+        """
+        Scrape official VJTI Training & Placement Office page for the latest B.Tech
+        placement PDF reports and upsert branch-wise summary rows into `placements`.
+        """
+        import io
+        import re
+        from pypdf import PdfReader
+
+        if not self.get_db_conn:
+            return {"status": "skipped", "reason": "No DB connection factory"}
+
+        tpo_url = "https://vjti.ac.in/training-and-placement-office/"
+        if not is_safe_url(tpo_url):
+            return {"status": "rejected_unsafe_url", "inserted": 0, "updated": 0}
+
+        headers = {"User-Agent": "VJTI-CampusChat-SyncBot/1.0 (+https://vjti.ac.in)"}
+        errors: List[str] = []
+        discovered: List[Tuple[int, str, str, float, int]] = []
+        pdfs_checked = 0
+
+        try:
+            resp = requests.get(tpo_url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+            if resp.status_code != 200:
+                return {"status": "error", "error": f"HTTP {resp.status_code}", "inserted": 0, "updated": 0}
+
+            soup = BeautifulSoup(resp.text, "html.parser")
+            pdf_targets: List[Tuple[int, str]] = []
+            for table in soup.find_all("table"):
+                rows = table.find_all("tr")
+                if not rows:
+                    continue
+                hdr = [c.get_text(" ", strip=True).lower() for c in rows[0].find_all(["th", "td"])]
+                if hdr[:2] != ["year", "view"]:
+                    continue
+                for tr in rows[1:]:
+                    cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+                    links = [a.get("href") for a in tr.find_all("a", href=True) if ".pdf" in a.get("href", "").lower()]
+                    if not cells or not links:
+                        continue
+                    yr_matches = re.findall(r"20\d{2}", cells[0])
+                    if not yr_matches:
+                        continue
+                    # e.g. "2026 - 2027" -> 2027, "2025 - 2026" -> 2026
+                    end_year = int(yr_matches[-1]) if len(yr_matches[-1]) == 4 else (2000 + int(yr_matches[-1]))
+                    pdf_url = urllib.parse.urljoin(tpo_url, links[0])
+                    if "btech" in pdf_url.lower() or "b.tech" in pdf_url.lower() or "ug-placement" in pdf_url.lower():
+                        pdf_targets.append((end_year, pdf_url))
+                if pdf_targets:
+                    break
+
+            for year_val, pdf_url in pdf_targets[:2]:
+                if not is_safe_url(pdf_url):
+                    continue
+                try:
+                    pdf_resp = requests.get(pdf_url, headers=headers, timeout=15)
+                    if pdf_resp.status_code != 200:
+                        errors.append(f"{year_val}: HTTP {pdf_resp.status_code}")
+                        continue
+                    pdfs_checked += 1
+                    reader = PdfReader(io.BytesIO(pdf_resp.content))
+                    page_text = reader.pages[0].extract_text() or ""
+                    for raw_line in page_text.splitlines():
+                        line = re.sub(r"\s+", " ", raw_line).strip()
+                        # Format A (2026-27): "1 B.Tech Computer 75 56 74.67 70 LPA"
+                        m_a = re.match(
+                            r"^\d+\s+B\.?\s*Tech\s+([A-Za-z &]+?)\s+(\d+)\s+(\d+)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*LPA",
+                            line,
+                            re.IGNORECASE,
+                        )
+                        if m_a:
+                            branch = f"B.Tech {m_a.group(1).strip()}"
+                            placed = int(m_a.group(3))
+                            highest_lpa = float(m_a.group(5))
+                            discovered.append((year_val, "On-Campus Overall", branch, highest_lpa, placed))
+                            continue
+                        # Format B (2025-26): "1 B. Tech Computer 87 74 + 3 = 77 88.51 50 19.74"
+                        m_b = re.match(
+                            r"^\d+\s+B\.?\s*Tech\s+([A-Za-z &]+?)\s+\d+\s+\d+\s*\+\s*\d+\s*=\s*(\d+)\s+\d+(?:\.\d+)?\s+(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?",
+                            line,
+                            re.IGNORECASE,
+                        )
+                        if m_b:
+                            branch = f"B.Tech {m_b.group(1).strip()}"
+                            placed = int(m_b.group(2))
+                            highest_lpa = float(m_b.group(3))
+                            discovered.append((year_val, "On-Campus Overall", branch, highest_lpa, placed))
+                except Exception as exc:
+                    errors.append(f"{year_val}: {exc}")
+        except Exception as exc:
+            errors.append(f"TPO fetch error: {exc}")
+
+        if not discovered:
+            return {"status": "no_records", "pdfs_checked": pdfs_checked, "inserted": 0, "updated": 0, "errors": errors}
+
+        inserted = 0
+        updated = 0
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        try:
+            for year_val, company, branch, pkg_lpa, placed in discovered:
+                cur.execute(
+                    "SELECT id, package_lpa, students_placed FROM placements WHERE year = %s AND LOWER(company) = LOWER(%s) AND LOWER(branch) = LOWER(%s) LIMIT 1;",
+                    (year_val, company, branch),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    if abs(float(existing[1] or 0) - pkg_lpa) > 0.01 or int(existing[2] or 0) != placed:
+                        cur.execute(
+                            "UPDATE placements SET package_lpa = %s, students_placed = %s WHERE id = %s;",
+                            (pkg_lpa, placed, existing[0]),
+                        )
+                        updated += 1
+                else:
+                    cur.execute(
+                        "INSERT INTO placements (year, company, branch, package_lpa, students_placed) VALUES (%s, %s, %s, %s, %s);",
+                        (year_val, company, branch, pkg_lpa, placed),
+                    )
+                    inserted += 1
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            errors.append(f"DB error: {exc}")
+        finally:
+            cur.close()
+            conn.close()
+
+        return {
+            "status": "success",
+            "pdfs_checked": pdfs_checked,
+            "discovered": len(discovered),
+            "inserted": inserted,
+            "updated": updated,
+            "errors": errors,
+        }
+
+    def sync_cutoffs_directory(self) -> Dict[str, Any]:
+        """
+        Scrape official VJTI UG admission page for the latest B.Tech cutoff PDF
+        and upsert category percentiles into PostgreSQL `cutoffs`.
+        """
+        import io
+        import re
+        from pypdf import PdfReader
+
+        if not self.get_db_conn:
+            return {"status": "skipped", "reason": "No DB connection factory"}
+
+        ug_url = "https://vjti.ac.in/undergraduate-admission/"
+        if not is_safe_url(ug_url):
+            return {"status": "rejected_unsafe_url", "inserted": 0, "updated": 0}
+
+        headers = {"User-Agent": "VJTI-CampusChat-SyncBot/1.0 (+https://vjti.ac.in)"}
+        errors: List[str] = []
+        discovered: List[Tuple[int, str, str, float]] = []
+
+        try:
+            resp = requests.get(ug_url, headers=headers, timeout=REQUEST_TIMEOUT_SEC)
+            if resp.status_code != 200:
+                return {"status": "error", "error": f"HTTP {resp.status_code}", "inserted": 0, "updated": 0}
+
+            soup = BeautifulSoup(resp.text, "html.parser")
+            cutoff_pdf = None
+            cutoff_year = 2025
+            for a in soup.find_all("a", href=True):
+                href = a.get("href", "")
+                txt = a.get_text(" ", strip=True).lower()
+                if ".pdf" in href.lower() and ("cut off" in txt or "cut-off" in href.lower()) and "direct second" not in txt and "dse" not in href.lower():
+                    cutoff_pdf = urllib.parse.urljoin(ug_url, href)
+                    yr_m = re.search(r"(20\d{2})", txt + " " + href)
+                    if yr_m:
+                        cutoff_year = int(yr_m.group(1))
+                    break
+
+            if not cutoff_pdf or not is_safe_url(cutoff_pdf):
+                return {"status": "no_records", "inserted": 0, "updated": 0, "errors": ["No UG cutoff PDF found"]}
+
+            pdf_resp = requests.get(cutoff_pdf, headers=headers, timeout=15)
+            if pdf_resp.status_code != 200:
+                return {"status": "error", "error": f"PDF HTTP {pdf_resp.status_code}", "inserted": 0, "updated": 0}
+
+            reader = PdfReader(io.BytesIO(pdf_resp.content))
+            page_text = reader.pages[0].extract_text() or ""
+            # Columns on page 1: GOPEN GSEBC GSC GST GVJ GNT1 GNT2 GNT3 GOBC EWS
+            cat_map = [
+                (0, "GOPENS"),
+                (2, "GSCS"),
+                (3, "GSTS"),
+                (8, "GOBCS"),
+                (9, "EWS"),
+            ]
+            branch_normalize = {
+                "COMPUTER ENGINEERING": "Computer Engineering",
+                "INFORMATION TECHNOLOGY": "Information Technology",
+                "ELECTRONICS AND TELICOMUNICATION": "Electronics & Telecom",
+                "ELECTRONICS AND TELECOMMUNICATION": "Electronics & Telecom",
+                "ELECTRONICS ENGINEERING": "Electronics Engineering",
+                "ELECTRICAL ENGINEERING": "Electrical Engineering",
+                "MECHANICAL ENGINEERING": "Mechanical Engineering",
+                "CIVIL ENGINEERING": "Civil Engineering",
+                "PRODUCTION ENGINEERING": "Production Engineering",
+                "TEXTILE TECHNOLOGY": "Textile Technology",
+            }
+            for raw_line in page_text.splitlines():
+                line = re.sub(r"\s+", " ", raw_line).strip()
+                m_branch = re.match(r"^\d+\s+([A-Z &]+?)\s+\d+", line)
+                if not m_branch:
+                    continue
+                raw_branch = m_branch.group(1).strip()
+                branch_name = branch_normalize.get(raw_branch, raw_branch.title())
+                # Extract tokens after branch name: either "rank (percentile)" or "-"
+                rest = line[m_branch.start(1) + len(m_branch.group(1)):].strip()
+                tokens = re.findall(r"\d+\s*\(\s*\d+(?:\.\d+)?\s*\)|-", rest)
+                for idx, db_cat in cat_map:
+                    if idx >= len(tokens):
+                        continue
+                    tok = tokens[idx]
+                    pm = re.search(r"\((\d+(?:\.\d+)?)\)", tok)
+                    if pm:
+                        pct = round(float(pm.group(1)), 2)
+                        discovered.append((cutoff_year, branch_name, db_cat, pct))
+        except Exception as exc:
+            errors.append(f"Cutoff sync error: {exc}")
+
+        if not discovered:
+            return {"status": "no_records", "inserted": 0, "updated": 0, "errors": errors}
+
+        inserted = 0
+        updated = 0
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        try:
+            for yr, branch, cat, pct in discovered:
+                cur.execute(
+                    "SELECT id, percentile FROM cutoffs WHERE year = %s AND LOWER(branch) = LOWER(%s) AND LOWER(category) = LOWER(%s) LIMIT 1;",
+                    (yr, branch, cat),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    if abs(float(existing[1] or 0) - pct) > 0.01:
+                        cur.execute("UPDATE cutoffs SET percentile = %s WHERE id = %s;", (pct, existing[0]))
+                        updated += 1
+                else:
+                    cur.execute(
+                        "INSERT INTO cutoffs (year, branch, category, percentile) VALUES (%s, %s, %s, %s);",
+                        (yr, branch, cat, pct),
+                    )
+                    inserted += 1
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            errors.append(f"DB error: {exc}")
+        finally:
+            cur.close()
+            conn.close()
+
+        return {
+            "status": "success",
+            "discovered": len(discovered),
+            "inserted": inserted,
+            "updated": updated,
+            "errors": errors,
+        }
+
+    def sync_structured_tables(self) -> Dict[str, Any]:
+        """Run all structured PostgreSQL table syncs and invalidate CacheMind if data changed."""
+        faculty_res = self.sync_faculty_directory()
+        programs_res = self.sync_programs_directory()
+        placements_res = self.sync_placements_directory()
+        cutoffs_res = self.sync_cutoffs_directory()
+
+        total_changed = sum(
+            int(r.get("inserted", 0)) + int(r.get("updated", 0))
+            for r in (faculty_res, programs_res, placements_res, cutoffs_res)
+        )
+        cache_invalidated = False
+        if total_changed > 0 and self.cachemind is not None:
+            try:
+                self.cachemind.clear()
+                cache_invalidated = True
+            except Exception as exc:
+                print(f"⚠️ CacheMind clear after table sync failed: {exc}")
+
+        return {
+            "status": "success",
+            "total_changed": total_changed,
+            "cache_invalidated": cache_invalidated,
+            "faculty": faculty_res,
+            "programs": programs_res,
+            "placements": placements_res,
+            "cutoffs": cutoffs_res,
+        }
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-import { Bot, MapPin, Users, GraduationCap, Settings, Info } from "lucide-react";
+import { Bot, MapPin, Users, GraduationCap, MessageSquare, ShieldCheck, LogOut } from "lucide-react";
+import { Link } from "react-router-dom";
 import {
   Sidebar,
   SidebarContent,
@@ -12,31 +13,31 @@ import {
 } from "@/components/ui/sidebar";
 
 interface AppSidebarProps {
+  onChatSelect?: () => void;
   onCampusMapToggle?: () => void;
+  onFacultySelect?: () => void;
+  onPlacementsSelect?: () => void;
+  isAdmin?: boolean;
+  onLogout?: () => void;
 }
 
-const quickActions = [
-  { title: "Campus Map", icon: MapPin },
-  {
-    title: "Faculty Info",
-    icon: Users,
-    href: "https://vjti.ac.in/electrical-engineering/",
-  },
-  {
-    title: "Placements",
-    icon: GraduationCap,
-    href: "https://vjti.ac.in/training-and-placement-office/",
-  },
-];
-
-const settingsItems = [
-  { title: "About", icon: Info },
-  { title: "Settings", icon: Settings },
-];
-
-export function AppSidebar({ onCampusMapToggle }: AppSidebarProps) {
+export function AppSidebar({
+  onChatSelect,
+  onCampusMapToggle,
+  onFacultySelect,
+  onPlacementsSelect,
+  isAdmin = false,
+  onLogout,
+}: AppSidebarProps) {
   const { state } = useSidebar();
   const isCollapsed = state === "collapsed";
+
+  const quickActions = [
+    { title: "Chat Assistant", icon: MessageSquare, onClick: onChatSelect },
+    { title: "Campus Map", icon: MapPin, onClick: onCampusMapToggle },
+    { title: "Faculty Info", icon: Users, onClick: onFacultySelect },
+    { title: "Placements", icon: GraduationCap, onClick: onPlacementsSelect },
+  ];
 
   return (
     <Sidebar
@@ -53,28 +54,17 @@ export function AppSidebar({ onCampusMapToggle }: AppSidebarProps) {
             <SidebarMenu>
               {quickActions.map((item) => (
                 <SidebarMenuItem key={item.title}>
-                  {item.title === "Placements" && item.href ? (
-                    <SidebarMenuButton asChild className="hover:bg-accent/10">
-                      <a href={item.href} target="_blank" rel="noopener noreferrer">
-                        <item.icon className="h-4 w-4" />
-                        {!isCollapsed && <span>{item.title}</span>}
-                      </a>
-                    </SidebarMenuButton>
-                  ) : (
-                    <SidebarMenuButton
-                      className="hover:bg-accent/10"
-                      onClick={() => {
-                        if (item.title === "Campus Map" && onCampusMapToggle) {
-                          onCampusMapToggle();
-                        } else if (item.href) {
-                          window.location.href = item.href;
-                        }
-                      }}
-                    >
-                      <item.icon className="h-4 w-4" />
-                      {!isCollapsed && <span>{item.title}</span>}
-                    </SidebarMenuButton>
-                  )}
+                  <SidebarMenuButton
+                    className="hover:bg-accent/10"
+                    onClick={() => {
+                      if (item.onClick) {
+                        item.onClick();
+                      }
+                    }}
+                  >
+                    <item.icon className="h-4 w-4" />
+                    {!isCollapsed && <span>{item.title}</span>}
+                  </SidebarMenuButton>
                 </SidebarMenuItem>
               ))}
             </SidebarMenu>
@@ -84,14 +74,26 @@ export function AppSidebar({ onCampusMapToggle }: AppSidebarProps) {
         <SidebarGroup className="mt-auto">
           <SidebarGroupContent>
             <SidebarMenu>
-              {settingsItems.map((item) => (
-                <SidebarMenuItem key={item.title}>
-                  <SidebarMenuButton className="hover:bg-accent/10">
-                    <item.icon className="h-4 w-4" />
-                    {!isCollapsed && <span>{item.title}</span>}
+              {isAdmin ? (
+                <SidebarMenuItem>
+                  <SidebarMenuButton
+                    className="hover:bg-accent/10 text-muted-foreground"
+                    onClick={onLogout}
+                  >
+                    <LogOut className="h-4 w-4" />
+                    {!isCollapsed && <span>Sign Out (Admin)</span>}
                   </SidebarMenuButton>
                 </SidebarMenuItem>
-              ))}
+              ) : (
+                <SidebarMenuItem>
+                  <SidebarMenuButton asChild className="hover:bg-accent/10 text-muted-foreground">
+                    <Link to="/admin-login">
+                      <ShieldCheck className="h-4 w-4" />
+                      {!isCollapsed && <span>Admin Login</span>}
+                    </Link>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              )}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>

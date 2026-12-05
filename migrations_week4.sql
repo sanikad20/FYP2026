@@ -100,10 +100,11 @@ CREATE TABLE IF NOT EXISTS document_sync_sources (
 -- Seed initial approved VJTI categories if not present
 INSERT INTO document_sync_sources (name, category, source_url, check_interval_minutes)
 VALUES
-    ('VJTI Academic Notices', 'academic_notices', 'https://vjti.ac.in/academic-notices/', 360),
-    ('VJTI Examination Notices', 'circulars', 'https://vjti.ac.in/examination-notices/', 360),
-    ('VJTI Admissions Announcements', 'admissions', 'https://vjti.ac.in/admissions/', 360),
-    ('VJTI Academic Calendar & Regulations', 'calendars', 'https://vjti.ac.in/academic-calendar/', 360)
+    ('VJTI Examination Section', 'circulars', 'https://vjti.ac.in/degree-exam-section/', 360),
+    ('VJTI UG Admissions', 'admissions', 'https://vjti.ac.in/undergraduate-admission/', 360),
+    ('VJTI PG Admissions', 'admissions', 'https://vjti.ac.in/post-graduate-admission/', 360),
+    ('VJTI Academic Calendar & Regulations', 'calendars', 'https://vjti.ac.in/academic-calendar/', 360),
+    ('VJTI Training & Placement Office', 'placements', 'https://vjti.ac.in/training-and-placement-office/', 360)
 ON CONFLICT (source_url) DO NOTHING;
 
 -- 6. Document Sync History

@@ -39,6 +39,7 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import json
 import re
+import uuid
 import networkx as nx
 import psycopg2
 import psycopg2.extras
@@ -69,8 +70,8 @@ CORS(app, supports_credentials=True)
 app.register_blueprint(navigation_bp)   # registers /api/navigate endpoints
 
 # ── Configuration ──
-ROUTING_MODEL  = "llama3.2:1b"   # fast small model — ONLY picks which tool to use
-RESPONSE_MODEL = "llama3"        # full model — writes SQL + generates the final answer
+ROUTING_MODEL  = os.environ.get("ROUTING_MODEL", "llama3.2:1b")   # fast small model — ONLY picks which tool to use
+RESPONSE_MODEL = os.environ.get("RESPONSE_MODEL", "llama3")       # full model — writes SQL + generates the final answer
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 DOCS_FOLDER = os.path.join(BASE_DIR, "campus_documents")
 
@@ -394,6 +395,8 @@ def pdf_search(query):
                    "ESE", "MST", "CLASSES", "START", "END", "REGISTER",
                    "REGISTRATION", "PORTAL", "WEBSITE", "FEST",
                    "TECHNOVANZA", "PRATIBIMB", "HOLIDAY", "BREAK"]
+    placement_k = ["PLACEMENT", "PLACEMENTS", "TPO", "ELIGIBILITY",
+                   "RECRUIT", "INTERNSHIP", "OFFER", "CTC"]
 
     prioritized_docs = []
     other_docs       = []
@@ -417,13 +420,17 @@ def pdf_search(query):
             or any(k in content for k in fee_k)
         ):
             is_priority = True
+        elif any(k in q_upper for k in placement_k) and (
+            "PLACEMENT" in source_name or any(k in content for k in placement_k)
+        ):
+            is_priority = True
 
         if is_priority:
             prioritized_docs.append(d)
         else:
             other_docs.append(d)
 
-    final_docs   = (prioritized_docs + other_docs)[:10]
+    final_docs   = (prioritized_docs + other_docs)[:5]
     context_list = []
     for d in final_docs:
         source = os.path.basename(d.metadata.get('source', 'Unknown File'))
@@ -844,10 +851,51 @@ document_manager_w4.prefetch_engine = prefetch_engine_w4
 sync_service_w4 = VJTIWebsiteSyncService(
     db_connection_factory=get_db_connection,
     ingestion_pipeline=ingestion_pipeline_w4,
+    cachemind_instance=cachemind,
 )
 
 print("[Week4] Week 4 services initialized (DocumentManager, IngestionPipeline, PrefetchEngine, SyncService).")
 print(f"[Week4] Prefetch engine: enabled={prefetch_engine_w4.enabled}, threshold={prefetch_engine_w4.confidence_threshold}")
+
+# ── Week 5: Evidence Verification & Hallucination Reduction ───────────────────
+from evidence_verifier import EvidenceVerifier
+
+evidence_verifier = EvidenceVerifier(verifier_llm=routing_llm)
+print(
+    f"[Week5] EvidenceVerifier initialized "
+    f"(min_support={evidence_verifier.min_support_score}, strict_reject={evidence_verifier.strict_reject})"
+)
+
+
+def _extract_pdf_source(bot_text: str, tool_result: str = "") -> "str | None":
+    """Extract PDF filename (supporting spaces) from retrieved source headers or answer text."""
+    for text in (tool_result, bot_text):
+        if not text:
+            continue
+        tagged = re.search(r"(?:OFFICIAL SOURCE:\s*|Source:\s*)([^\n\]]+\.pdf)", text, re.IGNORECASE)
+        if tagged:
+            return os.path.basename(tagged.group(1).strip())
+    fallback = re.search(r"([A-Za-z0-9_\-]+\.pdf)", bot_text or "")
+    return fallback.group(1) if fallback else None
+
+
+def _verify_tool_answer(user_message: str, draft_text: str, tool_name: str, tool_result: str) -> "tuple[str, dict]":
+    """Run Week 5 evidence verification on tool-backed LLM responses."""
+    src_type = "sql" if tool_name in ["Campus_SQL_Data", "SQL"] else "pdf"
+    verdict = evidence_verifier.verify(
+        query=user_message,
+        answer=draft_text,
+        evidence_text=str(tool_result or ""),
+        source_type=src_type,
+    )
+    meta = {
+        "status": verdict["status"],
+        "supported": verdict["supported"],
+        "support_score": verdict["support_score"],
+        "method": verdict["method"],
+        "unsupported_claims": verdict["unsupported_claims"],
+    }
+    return verdict["final_answer"], meta
 
 # ═════════════════════════════════════════════════════════════════════════════
 # INTERCEPT STACK  (evaluated top-to-bottom in _run_routing)
@@ -1020,6 +1068,7 @@ PDF_FORCE_KEYWORDS = {
     "cap round", "freeze", "float", "betterment",
     "anti-ragging", "anti ragging", "ragging",
     "attendance rule", "attendance policy",
+    "placement", "placements", "placement policy", "placement eligibility",
 }
 
 
@@ -1248,13 +1297,47 @@ def _dept_patterns_for_query(msg_lower: str) -> list[str]:
     return patterns
 
 
-def _try_faculty_directory_answer(user_message: str) -> str | None:
-    """Direct faculty directory resolver for listing faculty names and departments."""
+def _try_faculty_directory_rows(user_message: str) -> "tuple[str | None, list[dict]]":
+    """Direct faculty directory resolver returning (summary_text, structured_rows)."""
     msg_lower = user_message.lower().strip()
 
     if any(k in msg_lower for k in ["director", "dean", "hod", "head of department", "email", "mail", "contact"]):
-        return None
+        return None, []
 
+    name_match = re.search(r"\b(?:find|search|who is)\s+faculty(?:\s+named)?\s+([a-z.\s]{2,40})", msg_lower)
+    if not name_match:
+        name_match = re.search(r"\bfaculty\s+named\s+([a-z.\s]{2,40})", msg_lower)
+    if name_match:
+        search_name = name_match.group(1).strip(" ?.!," )
+        if search_name and search_name not in {"in", "of", "from", "all"}:
+            conn = None
+            try:
+                conn = get_db_connection()
+                cur = conn.cursor()
+                term = f"%{search_name}%"
+                cur.execute(
+                    "SELECT name, department, designation, email FROM faculty "
+                    "WHERE name ILIKE %s OR aliases ILIKE %s ORDER BY name LIMIT 10;",
+                    (term, term),
+                )
+                rows = cur.fetchall()
+                cur.close()
+            except Exception as e:
+                print(f"Error searching faculty by name in PG: {e}")
+                rows = []
+            finally:
+                if conn:
+                    conn.close()
+            if rows:
+                structured = [
+                    {"name": n, "department": d, "designation": des, "email": em}
+                    for n, d, des, em in rows
+                ]
+                parts = [f"{n} ({des}, {d} — {em})" for n, d, des, em in rows]
+                return "Matching faculty records: " + "; ".join(parts) + ".", structured
+            return f"I couldn't find any faculty member matching '{search_name}' in the campus database.", []
+
+    dept_patterns = _dept_patterns_for_query(msg_lower)
     asks_directory = any(
         k in msg_lower
         for k in [
@@ -1270,29 +1353,10 @@ def _try_faculty_directory_answer(user_message: str) -> str | None:
             "tell me the faculty",
             "show faculty",
         ]
-    )
+    ) or ("faculty" in msg_lower and bool(dept_patterns))
     if not asks_directory:
-        return None
+        return None, []
 
-    has_explicit_department = any(
-        k in msg_lower
-        for k in [
-            " civil",
-            " computer",
-            " information technology",
-            " electrical",
-            " electronics",
-            " extc",
-            " entc",
-            " telecom",
-            " mechanical",
-            " production",
-            " textile",
-            " humanities",
-            " structural",
-        ]
-    )
-    dept_patterns = _dept_patterns_for_query(msg_lower) if has_explicit_department else []
     where_sql = ""
     params: list[str] = []
     if dept_patterns:
@@ -1303,7 +1367,7 @@ def _try_faculty_directory_answer(user_message: str) -> str | None:
         where_sql = " WHERE " + " OR ".join(dept_clauses)
 
     sql = (
-        "SELECT name, department "
+        "SELECT name, department, designation, email "
         "FROM faculty"
         f"{where_sql} "
         "ORDER BY department, name"
@@ -1318,18 +1382,28 @@ def _try_faculty_directory_answer(user_message: str) -> str | None:
         cur.close()
     except Exception as e:
         print(f"Error querying faculty directory in PG: {e}")
-        return None
+        return None, []
     finally:
         if conn:
             conn.close()
 
     if not rows:
-        return None
+        return None, []
 
-    parts = [f"{name} — {department}" for name, department in rows]
+    structured = [
+        {"name": name, "department": department, "designation": designation, "email": email}
+        for name, department, designation, email in rows
+    ]
+    parts = [f"{name} — {department}" for name, department, _, _ in rows]
     if len(parts) == 1:
-        return f"The faculty member is {parts[0]}."
-    return "Here are the faculty members and departments: " + "; ".join(parts) + "."
+        return f"The faculty member is {parts[0]}.", structured
+    return "Here are the faculty members and departments: " + "; ".join(parts) + ".", structured
+
+
+def _try_faculty_directory_answer(user_message: str) -> str | None:
+    """Direct faculty directory resolver for listing/searching faculty names and departments."""
+    text, _ = _try_faculty_directory_rows(user_message)
+    return text
 
 
 def _try_faculty_contact_answer(user_message: str) -> str | None:
@@ -1619,6 +1693,30 @@ def get_current_user():
     return None
 
 
+def _resolve_session_key(raw_session_id: str) -> str:
+    """Isolate chat histories per authenticated user or per-browser guest cookie."""
+    clean_sid = (raw_session_id or "default").strip()[:100] or "default"
+    user = get_current_user()
+    if user and user.get("id"):
+        return f"u{user['id']}:{clean_sid}"
+    guest_id = session.get("guest_id")
+    if not guest_id:
+        guest_id = uuid.uuid4().hex[:12]
+        session["guest_id"] = guest_id
+    return f"g_{guest_id}:{clean_sid}"
+
+
+def _session_namespace_prefix() -> str:
+    """Return the session key prefix owned by the current caller."""
+    user = get_current_user()
+    if user and user.get("id"):
+        return f"u{user['id']}:"
+    guest_id = session.get("guest_id")
+    if guest_id:
+        return f"g_{guest_id}:"
+    return "__none__:"
+
+
 def login_required(f):
     """Decorator requiring a logged-in user."""
     @wraps(f)
@@ -1772,6 +1870,59 @@ def auth_login():
             conn.close()
 
 
+@app.route("/api/auth/admin-login", methods=["POST"])
+def auth_admin_login():
+    """Dedicated administrator login endpoint: rejects non-admin roles with 403."""
+    data = request.json or {}
+    username = data.get("username", "").strip()
+    password = data.get("password", "").strip()
+
+    if not username or not password:
+        return jsonify({"error": "Username and password required"}), 400
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, username, password_hash, role, email FROM users WHERE username = %s;",
+            (username,),
+        )
+        row = cur.fetchone()
+        cur.close()
+
+        if not row or not check_password_hash(row[2], password):
+            return jsonify({"error": "Invalid username or password"}), 401
+
+        user_id, uname, _, role, email = row
+        if role != "admin":
+            return jsonify({
+                "error": "Forbidden",
+                "message": "Administrator privileges are required to sign in here.",
+            }), 403
+
+        session["user_id"] = user_id
+        session["username"] = uname
+        session["role"] = role
+        session["email"] = email
+
+        return jsonify({
+            "status": "success",
+            "message": "Admin logged in successfully",
+            "user": {
+                "id": user_id,
+                "username": uname,
+                "role": role,
+                "email": email,
+            },
+        }), 200
+    except Exception as e:
+        return jsonify({"error": "Admin login error", "detail": str(e)}), 500
+    finally:
+        if conn:
+            conn.close()
+
+
 @app.route("/api/auth/logout", methods=["POST"])
 def auth_logout():
     """Clear session and log out the user."""
@@ -1816,6 +1967,7 @@ def admin_status():
         "redis_connected": sessions.use_redis,
         "redis_active_sessions": len(list(sessions.items())),
         "cachemind": cachemind.get_stats(),
+        "evidence_verification": evidence_verifier.get_stats(),
         "message": "Admin privileges verified. All systems operational."
     }), 200
 
@@ -1914,6 +2066,32 @@ def cache_simulate_comparison_endpoint():
         "status": "ok",
         "simulation": results
     }), 200
+
+
+@app.route("/api/verification/stats", methods=["GET"])
+def verification_stats_endpoint():
+    """Return Week 5 evidence-verification and hallucination-reduction metrics."""
+    return jsonify({
+        "status": "ok",
+        "verification": evidence_verifier.get_stats(),
+    }), 200
+
+
+@app.route("/api/cache/benchmark", methods=["POST", "GET"])
+def cache_benchmark_endpoint():
+    """Run Week 8 controlled benchmark (CacheMind vs Plain LRU vs Plain LFU vs Semantic LRU)."""
+    from benchmark_week8 import run_controlled_benchmark
+    data = (request.get_json(silent=True) or {}) if request.method == "POST" else {}
+    capacity = int(data.get("capacity", 6))
+    sim_llm_ms = float(data.get("simulated_llm_latency_ms", 1200.0))
+    queries = data.get("queries")
+    report = run_controlled_benchmark(
+        queries=queries,
+        capacity=capacity,
+        simulated_llm_latency_ms=sim_llm_ms,
+        embedding_model=embeddings,
+    )
+    return jsonify({"status": "ok", "benchmark": report}), 200
 
 
 # ── Campus Locations & Navigation ───────────────────────────────────────────
@@ -2108,13 +2286,9 @@ def _campus_location_response(user_message: str):
             "reply": (
                 "The Training and Placement Office is a VJTI campus office, but its specific building entrance "
                 "or room is not verified in the map data, so I won't guess its physical pin. I opened the map "
-                "and searched for TPO. The official page may have current office contact details."
+                "and searched for TPO."
             ),
             "map_action": {"query": "TPO"},
-            "external_link": {
-                "label": "VJTI Training and Placement Office",
-                "url": PLACEMENTS_URL,
-            },
         }
 
     if end_suggestion:
@@ -2140,36 +2314,17 @@ PLACEMENTS_URL = "https://vjti.ac.in/training-and-placement-office/"
 
 
 def _placements_response(user_message: str):
-    """Return verified placement rows from PostgreSQL or an explicit official link."""
+    """Return verified placement rows from PostgreSQL, or fall through to local PDF RAG."""
     normalized = _normalize_lookup_text(user_message)
     placement_query = any(term in normalized for term in ("placement", "placements", "tpo"))
     if not placement_query:
         return None
 
-    explicit_open = bool(re.search(r"\b(open|visit|go to|launch)\b", user_message, re.IGNORECASE)) or bool(
-        re.search(r"\b(website|webpage|official site|placement site)\b", user_message, re.IGNORECASE)
-    )
     physical_tpo_location = bool(re.search(r"\b(where is|where's|location of)\b", user_message, re.IGNORECASE)) and (
         "tpo" in normalized or "training and placement office" in normalized
     )
-    if physical_tpo_location and not explicit_open:
+    if physical_tpo_location:
         return None
-
-    asks_for_data = (
-        normalized in {"placement", "placements"}
-        or any(term in normalized for term in (
-            "statistic", "statistics", "report", "reports", "data", "package",
-            "how many", "rate", "offers", "companies", "salary",
-        ))
-    )
-    if not explicit_open and not asks_for_data:
-        return None
-
-    if explicit_open:
-        return {
-            "reply": "Here is VJTI's official Training and Placement Office webpage.",
-            "external_link": {"label": "VJTI Training and Placement Office", "url": PLACEMENTS_URL},
-        }
 
     try:
         with get_db_connection() as connection:
@@ -2192,22 +2347,96 @@ def _placements_response(user_message: str):
         ]
         return {
             "reply": "Placement records found in the campus database:\n" + "\n".join(details),
-            "external_link": {"label": "Official VJTI placement page", "url": PLACEMENTS_URL},
         }
 
-    return {
-        "reply": (
-            "I couldn't find verified placement statistics in the campus PostgreSQL database. "
-            "Please check VJTI's official Training and Placement Office page."
-        ),
-        "external_link": {"label": "VJTI Training and Placement Office", "url": PLACEMENTS_URL},
-    }
+    # Table is empty or unavailable: fall through to pdf_search() + local document RAG (Placement Policy.pdf)
+    return None
+
+
+@app.route("/api/faculty", methods=["GET"])
+def faculty_directory_endpoint():
+    """Public in-app faculty directory backed by PostgreSQL."""
+    dept = request.args.get("department", "").strip()
+    search = request.args.get("q", "").strip()
+
+    clauses = []
+    params = []
+    if dept:
+        patterns = _dept_patterns_for_query(f" {dept.lower()} ") or [dept]
+        sub = []
+        for pat in patterns:
+            sub.append("department ILIKE %s")
+            params.append(f"%{pat}%")
+        clauses.append("(" + " OR ".join(sub) + ")")
+    if search:
+        term = f"%{search}%"
+        clauses.append("(name ILIKE %s OR department ILIKE %s OR designation ILIKE %s OR aliases ILIKE %s)")
+        params.extend([term, term, term, term])
+
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    sql = (
+        "SELECT name, department, designation, email "
+        f"FROM faculty{where_sql} ORDER BY department, name LIMIT 100;"
+    )
+
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(sql, params)
+                rows = cursor.fetchall()
+        faculty_list = [
+            {
+                "name": r[0],
+                "department": r[1],
+                "designation": r[2],
+                "email": r[3],
+            }
+            for r in rows
+        ]
+        return jsonify({"faculty": faculty_list, "count": len(faculty_list)}), 200
+    except Exception as error:
+        app.logger.exception("Failed to load faculty directory from PostgreSQL")
+        return jsonify({"error": "Could not load faculty directory.", "detail": str(error)}), 503
+
+
+@app.route("/api/placements", methods=["GET"])
+def placements_directory_endpoint():
+    """Public in-app placements endpoint using PostgreSQL records or local Placement Policy.pdf."""
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT year, company, branch, package_lpa, students_placed "
+                    "FROM placements ORDER BY year DESC NULLS LAST, company LIMIT 50"
+                )
+                rows = cursor.fetchall()
+    except Exception:
+        rows = []
+
+    if rows:
+        records = [
+            {
+                "year": r[0],
+                "company": r[1],
+                "branch": r[2],
+                "package_lpa": r[3],
+                "students_placed": r[4],
+            }
+            for r in rows
+        ]
+        return jsonify({"source": "postgresql", "records": records, "count": len(records)}), 200
+
+    rag_text = pdf_search("placement policy eligibility criteria TPO")
+    return jsonify({
+        "source": "pdf_rag" if rag_text else "unavailable",
+        "records": [],
+        "policy_excerpt": rag_text or "Local placement information is currently unavailable.",
+    }), 200
 
 
 @app.route("/api/campus/locations", methods=["GET", "POST"])
-@login_required
 def campus_locations_endpoint():
-    """List verified campus map pins or save one as an administrator."""
+    """List verified campus map pins publicly or save one as an administrator."""
     if request.method == "GET":
         try:
             locations = _get_campus_locations()
@@ -2224,7 +2453,9 @@ def campus_locations_endpoint():
         })
 
     user = get_current_user()
-    if not user or user.get("role") != "admin":
+    if not user:
+        return jsonify({"error": "Unauthorized", "message": "Authentication required. Please log in first."}), 401
+    if user.get("role") != "admin":
         return jsonify({"error": "Only administrators can save verified campus locations."}), 403
 
     data = request.get_json(silent=True) or {}
@@ -2301,7 +2532,6 @@ def campus_locations_endpoint():
 
 
 @app.route("/api/campus/locations/search", methods=["GET"])
-@login_required
 def campus_location_search_endpoint():
     """Search campus locations by building name, department, room, or alias."""
     query = request.args.get("q", "").strip()
@@ -2328,7 +2558,6 @@ def campus_location_search_endpoint():
 
 
 @app.route("/api/campus/locations/<location_id>", methods=["GET"])
-@login_required
 def campus_location_detail_endpoint(location_id):
     """Return a single campus location record."""
     location = CAMPUS_LOCATION_MAP.get(location_id)
@@ -2338,7 +2567,6 @@ def campus_location_detail_endpoint(location_id):
 
 
 @app.route("/api/campus/route", methods=["GET"])
-@login_required
 def campus_route_endpoint():
     """Return the shortest valid walking route between two campus locations."""
     start_id = request.args.get("start", "").strip()
@@ -2365,12 +2593,12 @@ def campus_route_endpoint():
 
 
 @app.route("/api/chat", methods=["POST"])
-@login_required
 def chat_endpoint():
-    """Standard JSON response endpoint (non-streaming)."""
-    data         = request.json
+    """Standard JSON response endpoint (non-streaming, open to guests and logged-in users)."""
+    data         = request.json or {}
     user_message = data.get("message", "").strip()
-    session_id   = data.get("session_id", "default")
+    raw_sid      = data.get("session_id", "default")
+    session_id   = _resolve_session_key(raw_sid)
 
     if not user_message:
         return jsonify({"error": "Empty message"}), 400
@@ -2413,19 +2641,22 @@ def chat_endpoint():
         return jsonify(resp)
 
     # ── Cache MISS: Proceed with normal pipeline ──
+    faculty_directory, faculty_rows = _try_faculty_directory_rows(user_message)
+    if faculty_directory:
+        chat_history.append(HumanMessage(content=user_message))
+        chat_history.append(AIMessage(content=faculty_directory))
+        _trim_history(session_id, chat_history)
+        resp_data = {"reply": faculty_directory}
+        if faculty_rows:
+            resp_data["faculty"] = faculty_rows
+        cachemind.store(user_message, resp_data)
+        resp_data["cached"] = False
+        return jsonify(resp_data)
+
     response_sys = SystemMessage(content=RESPONSE_SYSTEM)
     chat_history.append(HumanMessage(content=user_message))
 
     route_type, arg1, arg2 = _run_routing(user_message, chat_history)
-
-    faculty_directory = _try_faculty_directory_answer(user_message)
-    if faculty_directory:
-        chat_history.append(AIMessage(content=faculty_directory))
-        _trim_history(session_id, chat_history)
-        resp_data = {"reply": faculty_directory}
-        cachemind.store(user_message, resp_data)
-        resp_data["cached"] = False
-        return jsonify(resp_data)
 
     # ── serve_pdf ──
     if route_type == "serve_pdf":
@@ -2527,21 +2758,29 @@ def chat_endpoint():
             bot_text = f"Information retrieved from campus documents:\n{clean_res[:400]}"
         final_response = AIMessage(content=bot_text)
 
-    chat_history.append(final_response)
+    bot_text, verification_meta = _verify_tool_answer(user_message, bot_text, tool_name, str(result))
+    if verification_meta["status"] != "verified":
+        print(
+            f"🛡️  [Week5 EvidenceVerifier] {verification_meta['status'].upper()} "
+            f"(score={verification_meta['support_score']}): {verification_meta['unsupported_claims']}"
+        )
+
+    chat_history.append(AIMessage(content=bot_text))
     _trim_history(session_id, chat_history)
 
-    source_file  = None
-    source_match = re.search(r'([A-Za-z0-9_\-]+\.pdf)', bot_text)
-    if source_match:
-        source_file = source_match.group(1)
+    source_file = _extract_pdf_source(bot_text, str(result))
 
-    response_data = {"reply": bot_text}
+    response_data = {
+        "reply": bot_text,
+        "verification": verification_meta,
+    }
     if source_file:
         response_data["source_file"] = source_file
         response_data["source_path"] = os.path.join(DOCS_FOLDER, source_file)
 
-    # Store cache entry for this query
-    cachemind.store(user_message, response_data)
+    # Store cache entry only when answer was not rejected as unverified
+    if verification_meta["status"] != "rejected":
+        cachemind.store(user_message, response_data)
     response_data["cached"] = False
 
     # Week 4: trigger background prefetch for predicted next queries
@@ -2556,10 +2795,9 @@ def chat_endpoint():
 
 
 @app.route("/api/chat/stream", methods=["POST"])
-@login_required
 def chat_stream_endpoint():
     """
-    Option B — Streaming SSE endpoint.
+    Option B — Streaming SSE endpoint (open to guests and logged-in users).
     Sends tokens to the frontend as they are generated so the user sees
     text appearing immediately instead of waiting for the full response.
 
@@ -2589,9 +2827,10 @@ def chat_stream_endpoint():
         }
       }
     """
-    data         = request.json
+    data         = request.json or {}
     user_message = data.get("message", "").strip()
-    session_id   = data.get("session_id", "default")
+    raw_sid      = data.get("session_id", "default")
+    session_id   = _resolve_session_key(raw_sid)
 
     if not user_message:
         return jsonify({"error": "Empty message"}), 400
@@ -2603,6 +2842,35 @@ def chat_stream_endpoint():
 
     # Week 4: record query transition for Markov chain training (before lookup)
     prefetch_engine_w4.record_user_query(session_id, user_message)
+
+    direct_response = _placements_response(user_message)
+    if direct_response is None:
+        direct_response = _campus_location_response(user_message)
+    if direct_response is not None:
+        reply_text = direct_response["reply"]
+        chat_history.append(HumanMessage(content=user_message))
+        chat_history.append(AIMessage(content=reply_text))
+        _trim_history(session_id, chat_history)
+        cachemind.store(user_message, direct_response)
+
+        def generate_direct():
+            for word in reply_text.split(" "):
+                yield f"data: {json.dumps({'token': word + ' '})}\n\n"
+            done_payload = dict(direct_response)
+            done_payload["done"] = True
+            done_payload["cached"] = False
+            done_payload["final_reply"] = reply_text
+            yield f"data: {json.dumps(done_payload)}\n\n"
+
+        return Response(
+            stream_with_context(generate_direct()),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
 
     # ── CacheMind Semantic Cache Intercept (Week 2) ──
     is_hit, cached_response, similarity, cache_lat_ms, matched_q = cachemind.lookup(user_message)
@@ -2643,17 +2911,22 @@ def chat_stream_endpoint():
     chat_history.append(HumanMessage(content=user_message))
 
     def generate():
-        route_type, arg1, arg2 = _run_routing(user_message, chat_history)
-
-        faculty_directory = _try_faculty_directory_answer(user_message)
+        faculty_directory, faculty_rows = _try_faculty_directory_rows(user_message)
         if faculty_directory:
             chat_history.append(AIMessage(content=faculty_directory))
             _trim_history(session_id, chat_history)
             for word in faculty_directory.split(" "):
                 yield f"data: {json.dumps({'token': word + ' '})}\n\n"
-            cachemind.store(user_message, {"reply": faculty_directory})
-            yield f"data: {json.dumps({'done': True, 'cached': False, 'final_reply': faculty_directory})}\n\n"
+            store_fac = {"reply": faculty_directory}
+            done_fac = {"done": True, "cached": False, "final_reply": faculty_directory}
+            if faculty_rows:
+                store_fac["faculty"] = faculty_rows
+                done_fac["faculty"] = faculty_rows
+            cachemind.store(user_message, store_fac)
+            yield f"data: {json.dumps(done_fac)}\n\n"
             return
+
+        route_type, arg1, arg2 = _run_routing(user_message, chat_history)
 
         # ── navigation ──
         if route_type == "navigation":
@@ -2759,25 +3032,31 @@ def chat_stream_endpoint():
             yield f"data: {json.dumps({'token': full_response})}\n\n"
 
         cleaned_response = _sanitize_response_style(full_response)
+        cleaned_response, verification_meta = _verify_tool_answer(
+            user_message, cleaned_response, tool_name, str(result)
+        )
         for word in cleaned_response.split(" "):
             yield f"data: {json.dumps({'token': word + ' '})}\n\n"
         chat_history.append(AIMessage(content=cleaned_response))
         _trim_history(session_id, chat_history)
 
-        source_file  = None
-        source_match = re.search(r'([A-Za-z0-9_\-]+\.pdf)', cleaned_response)
-        if source_match:
-            source_file = source_match.group(1)
+        source_file = _extract_pdf_source(cleaned_response, str(result))
 
-        store_payload = {"reply": cleaned_response}
-        done_payload = {"done": True, "cached": False, "final_reply": cleaned_response}
+        store_payload = {"reply": cleaned_response, "verification": verification_meta}
+        done_payload = {
+            "done": True,
+            "cached": False,
+            "final_reply": cleaned_response,
+            "verification": verification_meta,
+        }
         if source_file:
             store_payload["source_file"] = source_file
             store_payload["source_path"] = os.path.join(DOCS_FOLDER, source_file)
             done_payload["source_file"] = source_file
             done_payload["source_path"] = os.path.join(DOCS_FOLDER, source_file)
 
-        cachemind.store(user_message, store_payload)
+        if verification_meta["status"] != "rejected":
+            cachemind.store(user_message, store_payload)
 
         # Week 4: trigger background prefetch for predicted next queries
         _user_ctx = get_current_user()
@@ -2803,33 +3082,37 @@ def chat_stream_endpoint():
 
 @app.route("/api/history", methods=["GET"])
 def history_endpoint():
-    session_id = request.args.get("session_id", "default")
+    raw_sid = request.args.get("session_id", "default")
+    session_id = _resolve_session_key(raw_sid)
     if session_id not in sessions:
-        return jsonify({"session_id": session_id, "history": []})
+        return jsonify({"session_id": raw_sid, "history": []})
     serialized = []
     for msg in sessions[session_id]:
         if isinstance(msg, HumanMessage):
             serialized.append({"role": "user",      "content": msg.content})
         elif isinstance(msg, AIMessage):
             serialized.append({"role": "assistant", "content": msg.content})
-    return jsonify({"session_id": session_id, "history": serialized})
+    return jsonify({"session_id": raw_sid, "history": serialized})
 
 
 @app.route("/api/reset", methods=["POST"])
 def reset_endpoint():
     data       = request.json or {}
-    session_id = data.get("session_id", "default")
+    raw_sid    = data.get("session_id", "default")
+    session_id = _resolve_session_key(raw_sid)
     if session_id in sessions:
         sessions.pop(session_id)
-    return jsonify({"status": "ok", "message": f"Session '{session_id}' cleared."})
+    return jsonify({"status": "ok", "message": f"Session '{raw_sid}' cleared."})
 
 
 @app.route("/api/sessions", methods=["GET"])
 def sessions_endpoint():
+    prefix = _session_namespace_prefix()
     return jsonify({
         "sessions": [
-            {"session_id": sid, "message_count": len(msgs)}
+            {"session_id": sid[len(prefix):], "message_count": len(msgs)}
             for sid, msgs in sessions.items()
+            if sid.startswith(prefix)
         ]
     })
 

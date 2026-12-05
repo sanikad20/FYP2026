@@ -1,10 +1,8 @@
-import { useState, useEffect, useRef, type FormEvent } from "react";
-import { Bot, LogOut, Moon, Sun, FileText, Download, ExternalLink } from "lucide-react";
+import { useState, useEffect, useRef } from "react";
+import { Link } from "react-router-dom";
+import { Bot, LogOut, Moon, Sun, FileText, Download, ExternalLink, ShieldCheck } from "lucide-react";
 import { useTheme } from "@/components/ThemeProvider";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import MessageBubble from "@/components/chat/MessageBubble";
 import TypingIndicator from "@/components/chat/TypingIndicator";
 import MapPreviewCard from "@/components/chat/MapPreviewCard";
@@ -15,15 +13,13 @@ import CampusMapPanel from "@/components/campus/CampusMapPanel";
 import { AppSidebar } from "@/components/AppSidebar";
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import {
-  ApiError,
   checkHealth,
   getCurrentUser,
-  login,
   logout,
-  register,
   sendMessage,
   type CampusMapAction,
-  type ExternalLink,
+  type ExternalLink as ExternalLinkType,
+  type FacultyRecord,
   type AuthenticatedUser,
   type NavigationData,
 } from "@/lib/chatApi";
@@ -38,7 +34,8 @@ interface Message {
   servePdf?: string;
   servePdfPath?: string;
   navigation?: NavigationData;
-  externalLink?: ExternalLink;
+  externalLink?: ExternalLinkType;
+  faculty?: FacultyRecord[];
 }
 
 const buildPdfUrl = (filename: string, filepath?: string) => {
@@ -176,13 +173,6 @@ const Index = () => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthenticatedUser | null>(null);
-  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [isRegistering, setIsRegistering] = useState(false);
-  const [isCreatingAccount, setIsCreatingAccount] = useState(false);
-  const [username, setUsername] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
   const [messages, setMessages] = useState<Message[]>([
     {
       id: "1",
@@ -200,10 +190,9 @@ const Index = () => {
     checkHealth().then(setBackendOnline);
     getCurrentUser()
       .then(setCurrentUser)
-      .catch((error: unknown) => {
-        toast.error(error instanceof Error ? error.message : "Could not check your login status.");
-      })
-      .finally(() => setIsCheckingAuth(false));
+      .catch(() => {
+        setCurrentUser(null);
+      });
   }, []);
 
   useEffect(() => {
@@ -255,6 +244,17 @@ const Index = () => {
             navigation: response.navigation,
           },
         ]);
+      } else if (response.faculty && response.faculty.length > 0) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: (Date.now() + 1).toString(),
+            type: "faculty",
+            content: `${response.faculty?.length ?? 0} faculty records found:`,
+            isUser: false,
+            faculty: response.faculty,
+          },
+        ]);
       } else {
         setMessages((prev) => [
           ...prev,
@@ -270,11 +270,6 @@ const Index = () => {
       }
     } catch (error) {
       setIsTyping(false);
-      if (error instanceof ApiError && error.status === 401) {
-        setCurrentUser(null);
-        toast.error("Your login session expired. Please sign in again.");
-        return;
-      }
       const errorMessage = error instanceof Error
         ? error.message
         : "Could not reach the backend. Make sure the Python server is running.";
@@ -291,149 +286,44 @@ const Index = () => {
     }
   };
 
-  const handleLogin = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setIsLoggingIn(true);
-    try {
-      const user = await login(username.trim(), password);
-      setCurrentUser(user);
-      setPassword("");
-      toast.success(`Welcome, ${user.username}.`);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Login failed.");
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleRegister = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setIsCreatingAccount(true);
-    try {
-      const normalizedUsername = username.trim();
-      await register(normalizedUsername, password, email.trim() || undefined);
-      const user = await login(normalizedUsername, password);
-      setCurrentUser(user);
-      setPassword("");
-      toast.success("Your account is ready.");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not create your account.");
-    } finally {
-      setIsCreatingAccount(false);
-    }
-  };
-
   const handleLogout = async () => {
     try {
       await logout();
       setCurrentUser(null);
-      setPassword("");
       toast.success("You have been signed out.");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Could not sign out.");
     }
   };
 
-  if (isCheckingAuth) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-transparent p-4">
-        <p className="text-sm text-muted-foreground">Checking your login...</p>
-      </div>
-    );
-  }
-
-  if (!currentUser) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-transparent p-4">
-        <Card className="w-full max-w-md">
-          <CardHeader className="items-center text-center">
-            <div className="mb-2 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
-              <Bot className="h-6 w-6 text-primary" />
-            </div>
-            <CardTitle>Smart Campus Assistant</CardTitle>
-            <CardDescription>
-              {isRegistering
-                ? "Create a student account to start chatting."
-                : "Sign in to start chatting with your campus assistant."}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form
-              className="space-y-4"
-              onSubmit={isRegistering ? handleRegister : handleLogin}
-            >
-              <div className="space-y-2">
-                <Label htmlFor="username">Username</Label>
-                <Input
-                  id="username"
-                  autoComplete="username"
-                  value={username}
-                  onChange={(event) => setUsername(event.target.value)}
-                  minLength={3}
-                  required
-                  disabled={isLoggingIn || isCreatingAccount}
-                />
-              </div>
-              {isRegistering && (
-                <div className="space-y-2">
-                  <Label htmlFor="email">Email (optional)</Label>
-                  <Input
-                    id="email"
-                    type="email"
-                    autoComplete="email"
-                    value={email}
-                    onChange={(event) => setEmail(event.target.value)}
-                    disabled={isCreatingAccount}
-                  />
-                </div>
-              )}
-              <div className="space-y-2">
-                <Label htmlFor="password">Password</Label>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete={isRegistering ? "new-password" : "current-password"}
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  minLength={isRegistering ? 6 : undefined}
-                  required
-                  disabled={isLoggingIn || isCreatingAccount}
-                />
-              </div>
-              <Button className="w-full" type="submit" disabled={isLoggingIn || isCreatingAccount}>
-                {isRegistering
-                  ? isCreatingAccount ? "Creating account..." : "Create account"
-                  : isLoggingIn ? "Signing in..." : "Sign in"}
-              </Button>
-            </form>
-            <p className="mt-4 text-center text-sm text-muted-foreground">
-              {isRegistering ? "Already have an account?" : "New here?"}{" "}
-              <button
-                type="button"
-                className="font-medium text-primary underline-offset-4 hover:underline"
-                onClick={() => {
-                  setIsRegistering((value) => !value);
-                  setPassword("");
-                }}
-                disabled={isLoggingIn || isCreatingAccount}
-              >
-                {isRegistering ? "Sign in" : "Create an account"}
-              </button>
-            </p>
-          </CardContent>
-        </Card>
-      </main>
-    );
-  }
+  const isAdmin = currentUser?.role === "admin";
 
   return (
     <SidebarProvider defaultOpen={true}>
       <div className="flex min-h-screen w-full bg-transparent">
         <AppSidebar
+          isAdmin={isAdmin}
+          onChatSelect={() => {
+            setMapAction(null);
+            setIsMapOpen(false);
+          }}
           onCampusMapToggle={() => {
             setMapAction(null);
             setIsMapOpen((value) => !value);
           }}
+          onFacultySelect={() => {
+            setIsMapOpen(false);
+            if (!isTyping) {
+              void handleSendMessage("Show all faculty members and departments");
+            }
+          }}
+          onPlacementsSelect={() => {
+            setIsMapOpen(false);
+            if (!isTyping) {
+              void handleSendMessage("Explain placement policy and eligibility criteria");
+            }
+          }}
+          onLogout={handleLogout}
         />
 
         <div className="flex flex-1 flex-col">
@@ -457,19 +347,35 @@ const Index = () => {
                 </div>
               </div>
               <div className="flex items-center gap-2">
-                <span className="hidden text-sm text-muted-foreground sm:inline">
-                  {currentUser.username}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={handleLogout}
-                  className="h-9 w-9 rounded-lg"
-                  title="Sign out"
-                  aria-label="Sign out"
-                >
-                  <LogOut className="h-4 w-4" />
-                </Button>
+                {isAdmin ? (
+                  <>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Admin
+                    </span>
+                    <span className="hidden text-sm text-muted-foreground sm:inline">
+                      {currentUser?.username}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={handleLogout}
+                      className="h-9 w-9 rounded-lg"
+                      title="Sign out"
+                      aria-label="Sign out"
+                    >
+                      <LogOut className="h-4 w-4" />
+                    </Button>
+                  </>
+                ) : (
+                  <Link
+                    to="/admin-login"
+                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-accent/20 hover:text-foreground"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Admin Login
+                  </Link>
+                )}
                 <Button
                   variant="ghost"
                   size="icon"
@@ -493,7 +399,7 @@ const Index = () => {
                       setMapAction(null);
                       setIsMapOpen(false);
                     }}
-                    isAdmin={currentUser.role === "admin"}
+                    isAdmin={isAdmin}
                     focusLocationId={mapAction?.location_id}
                     focusQuery={mapAction?.query}
                     routeStartId={mapAction?.start_id}
@@ -518,6 +424,39 @@ const Index = () => {
                       return <MapPreviewCard key={message.id} />;
                     }
                     if (message.type === "faculty") {
+                      if (message.faculty && message.faculty.length > 0) {
+                        return (
+                          <div key={message.id} className="flex justify-start">
+                            <div className="w-full max-w-3xl rounded-2xl border border-border bg-chat-bot-bg p-4 shadow-card">
+                              <p className="mb-3 text-sm font-medium text-foreground">
+                                {message.content || `Faculty Directory (${message.faculty.length})`}
+                              </p>
+                              <div className="max-h-80 overflow-auto rounded-lg border border-border">
+                                <table className="w-full text-left text-xs md:text-sm">
+                                  <thead className="sticky top-0 bg-muted/90 backdrop-blur-sm">
+                                    <tr className="border-b border-border">
+                                      <th className="px-3 py-2 font-semibold">Name</th>
+                                      <th className="px-3 py-2 font-semibold">Department</th>
+                                      <th className="px-3 py-2 font-semibold">Designation</th>
+                                      <th className="px-3 py-2 font-semibold">Email</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-border/60">
+                                    {message.faculty.map((member, idx) => (
+                                      <tr key={`${member.name}-${idx}`} className="hover:bg-muted/30">
+                                        <td className="px-3 py-2 font-medium">{member.name}</td>
+                                        <td className="px-3 py-2 text-muted-foreground">{member.department}</td>
+                                        <td className="px-3 py-2 text-muted-foreground">{member.designation}</td>
+                                        <td className="px-3 py-2 font-mono text-xs">{member.email}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
                       return <FacultyCarousel key={message.id} />;
                     }
                     if (message.type === "placements") {

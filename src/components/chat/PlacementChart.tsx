@@ -8,16 +8,8 @@ const PlacementChart = () => {
           Placement Statistics
         </h3>
         <p className="text-sm text-muted-foreground">
-          No verified placement statistics are available in the assistant yet.
+          Ask about placement policy, eligibility criteria, or TPO information in the chat assistant.
         </p>
-        <a
-          href="https://vjti.ac.in/training-and-placement-office/"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="mt-3 inline-block text-sm font-medium text-primary underline underline-offset-4"
-        >
-          Visit VJTI Training and Placement Office
-        </a>
       </Card>
     </div>
   );

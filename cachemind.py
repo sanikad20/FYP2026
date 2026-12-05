@@ -252,6 +252,10 @@ class CacheMind:
         self._increment_stat("total_evictions", len(evicted_ids))
         return evicted_ids
 
+    def delete_entry(self, entry_id: str) -> None:
+        """Public helper to remove a single entry and its vector from cache."""
+        self._delete_entry(entry_id)
+
     def _delete_entry(self, entry_id: str) -> None:
         """Remove single entry and its vector from Redis and in-memory store."""
         if self._is_redis_alive():

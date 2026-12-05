@@ -82,8 +82,9 @@ class PredictivePrefetchEngine:
         self._minute_prefetch_count = 0
         self._lock = threading.Lock()
 
-        # Thread pool for asynchronous background prefetching
+        # Thread pools: background prefetching + non-blocking DB transition persistence
         self._executor = ThreadPoolExecutor(max_workers=self.max_concurrent, thread_name_prefix="PrefetchWorker")
+        self._db_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PrefetchDB")
 
         # Telemetry metrics
         self.metrics = {
@@ -118,13 +119,15 @@ class PredictivePrefetchEngine:
                 FROM query_transitions;
             """)
             rows = cur.fetchall()
-            for r in rows:
-                p_hash, p_text, n_hash, n_text, count = r
-                if p_hash not in self._transitions:
-                    self._transitions[p_hash] = {}
-                self._transitions[p_hash][n_hash] = {"text": n_text, "count": count}
-                self._hash_to_text[p_hash] = p_text
-                self._hash_to_text[n_hash] = n_text
+            with self._lock:
+                for r in rows:
+                    p_hash, p_text, n_hash, n_text, count = r
+                    if p_hash not in self._transitions:
+                        self._transitions[p_hash] = {}
+                    existing = self._transitions[p_hash].get(n_hash, {}).get("count", 0)
+                    self._transitions[p_hash][n_hash] = {"text": n_text, "count": max(existing, count)}
+                    self._hash_to_text[p_hash] = p_text
+                    self._hash_to_text[n_hash] = n_text
             cur.close()
             conn.close()
             print(f"🔮 Loaded {len(rows)} query transitions from database.")
@@ -161,25 +164,28 @@ class PredictivePrefetchEngine:
 
             self.metrics["total_transitions_recorded"] += 1
 
-        # Persist asynchronously / safely to PostgreSQL
+        # Persist asynchronously to PostgreSQL so chat / cache-hit latency is never blocked
         if self.get_db_conn:
-            try:
-                conn = self.get_db_conn()
-                cur = conn.cursor()
-                cur.execute("""
-                    INSERT INTO query_transitions 
-                        (prev_query_hash, prev_query_text, next_query_hash, next_query_text, transition_count, last_transition_at)
-                    VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
-                    ON CONFLICT (prev_query_hash, next_query_hash)
-                    DO UPDATE SET 
-                        transition_count = query_transitions.transition_count + 1,
-                        last_transition_at = CURRENT_TIMESTAMP;
-                """, (p_hash, norm_prev, n_hash, norm_next))
-                conn.commit()
-                cur.close()
-                conn.close()
-            except Exception as e:
-                print(f"🔮 [Warning] Failed to persist transition to DB: {e}")
+            self._db_executor.submit(self._persist_transition_db, p_hash, norm_prev, n_hash, norm_next)
+
+    def _persist_transition_db(self, p_hash: str, norm_prev: str, n_hash: str, norm_next: str):
+        try:
+            conn = self.get_db_conn()
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT INTO query_transitions 
+                    (prev_query_hash, prev_query_text, next_query_hash, next_query_text, transition_count, last_transition_at)
+                VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
+                ON CONFLICT (prev_query_hash, next_query_hash)
+                DO UPDATE SET 
+                    transition_count = query_transitions.transition_count + 1,
+                    last_transition_at = CURRENT_TIMESTAMP;
+            """, (p_hash, norm_prev, n_hash, norm_next))
+            conn.commit()
+            cur.close()
+            conn.close()
+        except Exception as e:
+            print(f"🔮 [Warning] Failed to persist transition to DB: {e}")
 
     def record_user_query(self, session_id: str, query: str):
         """
@@ -192,17 +198,17 @@ class PredictivePrefetchEngine:
         q_hash = hash_query(norm)
 
         with self._lock:
+            self._hash_to_text[q_hash] = norm
             history = self._session_histories.setdefault(session_id, [])
             prev_hash = history[-1] if history else None
             history.append(q_hash)
             # Keep history to last 10 queries
             if len(history) > 10:
                 history.pop(0)
+            prev_text = self._hash_to_text.get(prev_hash, "") if prev_hash and prev_hash != q_hash else ""
 
-        if prev_hash and prev_hash != q_hash:
-            prev_text = self._hash_to_text.get(prev_hash, "")
-            if prev_text:
-                self.record_transition(prev_text, norm)
+        if prev_text:
+            self.record_transition(prev_text, norm)
 
     def predict_next_query(self, current_query: str) -> Optional[Tuple[str, float]]:
         """
@@ -272,7 +278,7 @@ class PredictivePrefetchEngine:
         # 2. Check if already cached in CacheMind
         if self.cachemind:
             try:
-                is_hit, cached_entry = self.cachemind.lookup(predicted_query)
+                is_hit, _, _, _, _ = self.cachemind.lookup(predicted_query)
                 if is_hit:
                     self.metrics["prefetches_skipped_cached"] += 1
                     return None
@@ -322,7 +328,7 @@ class PredictivePrefetchEngine:
         try:
             # Re-verify it is not already in cache
             if self.cachemind:
-                hit, _ = self.cachemind.lookup(predicted_query)
+                hit, _, _, _, _ = self.cachemind.lookup(predicted_query)
                 if hit:
                     return
 
@@ -363,10 +369,15 @@ class PredictivePrefetchEngine:
         Hook called when a user query results in a cache hit.
         If the cached response was prefetched, records a prefetch hit!
         """
-        is_prefetched = False
-        payload = cached_entry.get("response", {})
-        if isinstance(payload, dict) and payload.get("_prefetched"):
-            is_prefetched = True
+        if not isinstance(cached_entry, dict):
+            return
+
+        payload = (
+            cached_entry
+            if "_prefetched" in cached_entry
+            else cached_entry.get("response", {})
+        )
+        is_prefetched = isinstance(payload, dict) and bool(payload.get("_prefetched"))
 
         if is_prefetched:
             with self._lock:
@@ -429,7 +440,7 @@ class PredictivePrefetchEngine:
                 q_text = entry.get("query", "").lower()
                 resp_text = str(entry.get("response", "")).lower()
                 if any(term in q_text or term in resp_text for term in search_terms):
-                    self.cachemind.evict(eid)
+                    self.cachemind.delete_entry(eid)
                     invalidated_count += 1
         except Exception as e:
             print(f"🔮 [Warning] Error invalidating cache for document '{document_title}': {e}")

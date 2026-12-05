@@ -123,15 +123,15 @@ class TestWeek4Implementation(unittest.TestCase):
 
         # Query predictions for q1
         pred = prefetch_engine_w4.predict_next_query(q1)
-        # Prediction might be (predicted_text, confidence) or None depending on threshold
-        if pred:
-            self.assertIsInstance(pred[0], str)
-            self.assertGreaterEqual(pred[1], 0.0)
+        self.assertIsNotNone(pred, "Expected a predicted next query after recording A->B->C sequence")
+        self.assertEqual(pred[0], q2)
+        self.assertGreaterEqual(pred[1], 0.4)
 
         # Check telemetry / stats
         stats = prefetch_engine_w4.get_stats()
         self.assertIn("enabled", stats)
         self.assertIn("metrics", stats)
+        self.assertGreaterEqual(stats.get("distinct_transition_pairs", 0), 2)
         print(f"  [OK] Prefetch Engine Markov chain trained and queried successfully (distinct pairs: {stats.get('distinct_transition_pairs')}).")
 
     def test_04_prefetch_budget_and_cache_integration(self):

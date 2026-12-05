@@ -34,13 +34,21 @@ def init_admin_api(doc_mgr, pipeline, sync_svc, prefetch_eng, role_dec):
     role_required_decorator = role_dec
 
 
-def _require_admin():
-    """Helper decorator applying the injected role_required('admin') decorator."""
-    def decorator(f):
-        if role_required_decorator:
-            return role_required_decorator("admin")(f)
-        return f
-    return decorator
+def _authorize_admin():
+    """Enforce server-side admin RBAC: 401 if unauthenticated, 403 if non-admin."""
+    from backend_api_original import get_current_user
+    user = get_current_user()
+    if not user:
+        return None, (jsonify({
+            "error": "Unauthorized",
+            "message": "Authentication required. Please log in first.",
+        }), 401)
+    if user.get("role") != "admin":
+        return None, (jsonify({
+            "error": "Forbidden",
+            "message": "Admin privileges required.",
+        }), 403)
+    return user, None
 
 
 # ── Overview / Dashboard Summary ──────────────────────────────────────────────
@@ -48,11 +56,9 @@ def _require_admin():
 @admin_bp.route("/api/admin/overview", methods=["GET"])
 def admin_overview():
     """Dashboard statistics and system health."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden", "message": "Admin privileges required"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     doc_stats = document_manager.get_stats() if document_manager else {}
     sync_stats = sync_service.get_status() if sync_service else {}
@@ -72,11 +78,9 @@ def admin_overview():
 @admin_bp.route("/api/admin/documents", methods=["GET"])
 def list_documents():
     """List documents with optional search, approval filter, and pagination."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     search = request.args.get("search", "").strip() or None
     status = request.args.get("status", "all").strip()
@@ -100,11 +104,9 @@ def list_documents():
 @admin_bp.route("/api/admin/documents/<int:doc_id>", methods=["GET"])
 def get_document(doc_id: int):
     """Get single document details, versions, and audit history."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     if not document_manager:
         return jsonify({"error": "Service unavailable"}), 503
@@ -122,14 +124,10 @@ def upload_documents():
     Upload one or multiple PDF documents.
     Validates, chunks, embeds, and records metadata.
     """
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden", "message": "Admin privileges required to upload knowledge base documents"}), 403
-        username = user.get("username", "admin")
-    else:
-        username = "admin"
+    user, err = _authorize_admin()
+    if err:
+        return err
+    username = user.get("username", "admin")
 
     if not ingestion_pipeline:
         return jsonify({"error": "Ingestion pipeline not configured"}), 503
@@ -186,14 +184,10 @@ def upload_documents():
 @admin_bp.route("/api/admin/documents/<int:doc_id>/approve", methods=["POST"])
 def approve_document(doc_id: int):
     """Approve a document to make it searchable in RAG and invalidate old cache entries."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
-        username = user.get("username", "admin")
-    else:
-        username = "admin"
+    user, err = _authorize_admin()
+    if err:
+        return err
+    username = user.get("username", "admin")
 
     data = request.json or {}
     version_id = data.get("version_id")
@@ -214,14 +208,10 @@ def approve_document(doc_id: int):
 @admin_bp.route("/api/admin/documents/<int:doc_id>/reject", methods=["POST"])
 def reject_document(doc_id: int):
     """Reject a document."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
-        username = user.get("username", "admin")
-    else:
-        username = "admin"
+    user, err = _authorize_admin()
+    if err:
+        return err
+    username = user.get("username", "admin")
 
     data = request.json or {}
     reason = data.get("reason", "Rejected by administrator")
@@ -242,14 +232,10 @@ def reject_document(doc_id: int):
 @admin_bp.route("/api/admin/documents/<int:doc_id>/archive", methods=["POST"])
 def archive_document(doc_id: int):
     """Archive a document and exclude it from public chatbot retrieval."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
-        username = user.get("username", "admin")
-    else:
-        username = "admin"
+    user, err = _authorize_admin()
+    if err:
+        return err
+    username = user.get("username", "admin")
 
     try:
         res = document_manager.archive_document(document_id=doc_id, archived_by=username)
@@ -264,14 +250,10 @@ def replace_document(doc_id: int):
     Replace an existing document with a newer PDF file.
     Creates version N+1 while retaining audit history.
     """
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
-        username = user.get("username", "admin")
-    else:
-        username = "admin"
+    user, err = _authorize_admin()
+    if err:
+        return err
+    username = user.get("username", "admin")
 
     if "file" not in request.files:
         return jsonify({"error": "No replacement file provided"}), 400
@@ -312,11 +294,9 @@ def replace_document(doc_id: int):
 @admin_bp.route("/api/admin/documents/<int:doc_id>/reprocess", methods=["POST"])
 def reprocess_document(doc_id: int):
     """Re-run ingestion on an existing document file."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     doc = document_manager.get_document_details(doc_id)
     if not doc:
@@ -328,9 +308,14 @@ def reprocess_document(doc_id: int):
         return jsonify({"error": "Original file not found on storage"}), 404
 
     try:
-        # Re-run pipeline
+        import shutil
+        from document_ingestion import DIR_INCOMING
+        os.makedirs(DIR_INCOMING, exist_ok=True)
+        temp_copy = os.path.join(DIR_INCOMING, f"reprocess_{doc_id}_{os.path.basename(storage_path)}")
+        shutil.copy2(storage_path, temp_copy)
+        # Re-run pipeline on a copy so existing version storage_path stays intact
         res = ingestion_pipeline.process_file(
-            filepath=storage_path,
+            filepath=temp_copy,
             title=doc.get("title"),
             replace_doc_id=doc_id,
         )
@@ -344,11 +329,9 @@ def reprocess_document(doc_id: int):
 @admin_bp.route("/api/admin/sync/status", methods=["GET"])
 def sync_status():
     """Return synchronization scheduler state."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     if not sync_service:
         return jsonify({"error": "Sync service not configured"}), 503
@@ -359,11 +342,9 @@ def sync_status():
 @admin_bp.route("/api/admin/sync/run", methods=["POST"])
 def run_sync_now():
     """Trigger an immediate manual synchronization run."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     if not sync_service:
         return jsonify({"error": "Sync service not configured"}), 503
@@ -372,14 +353,40 @@ def run_sync_now():
     return jsonify(res), 200
 
 
+@admin_bp.route("/api/admin/sync/faculty", methods=["POST"])
+def sync_faculty_now():
+    """Trigger an immediate faculty directory synchronization from VJTI department pages."""
+    _, err = _authorize_admin()
+    if err:
+        return err
+
+    if not sync_service:
+        return jsonify({"error": "Sync service not configured"}), 503
+
+    res = sync_service.sync_faculty_directory()
+    return jsonify(res), 200
+
+
+@admin_bp.route("/api/admin/sync/tables", methods=["POST"])
+def sync_tables_now():
+    """Trigger immediate synchronization of structured PostgreSQL tables (faculty, programs, placements, cutoffs)."""
+    _, err = _authorize_admin()
+    if err:
+        return err
+
+    if not sync_service:
+        return jsonify({"error": "Sync service not configured"}), 503
+
+    res = sync_service.sync_structured_tables()
+    return jsonify(res), 200
+
+
 @admin_bp.route("/api/admin/sync/history", methods=["GET"])
 def sync_history():
     """Get history of synchronization cycles."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     limit = int(request.args.get("limit", 20))
     if not sync_service:
@@ -391,11 +398,9 @@ def sync_history():
 @admin_bp.route("/api/admin/sync/sources", methods=["GET", "POST"])
 def sync_sources():
     """List or add/update sync sources."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     if request.method == "GET":
         sources = sync_service.get_sources() if sync_service else []
@@ -446,6 +451,9 @@ def sync_sources():
 @admin_bp.route("/api/cache/prefetch/stats", methods=["GET"])
 def prefetch_stats():
     """Telemetry and transition graph statistics for predictive prefetching."""
+    _, err = _authorize_admin()
+    if err:
+        return err
     if not prefetch_engine:
         return jsonify({"error": "Prefetch engine not configured"}), 503
 
@@ -458,6 +466,9 @@ def prefetch_simulate():
     Simulate CacheMind performance with predictive prefetching ON vs OFF
     on a test sequence of queries.
     """
+    _, err = _authorize_admin()
+    if err:
+        return err
     data = request.json or {}
     queries = data.get("queries")
     if not queries:
@@ -486,11 +497,9 @@ def prefetch_simulate():
 @admin_bp.route("/api/cache/prefetch/toggle", methods=["POST"])
 def prefetch_toggle():
     """Enable or disable predictive prefetching."""
-    if role_required_decorator:
-        from backend_api_original import get_current_user
-        user = get_current_user()
-        if not user or user.get("role") != "admin":
-            return jsonify({"error": "Forbidden"}), 403
+    _, err = _authorize_admin()
+    if err:
+        return err
 
     data = request.json or {}
     enabled = bool(data.get("enabled", True))
