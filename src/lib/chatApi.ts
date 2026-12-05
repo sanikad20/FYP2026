@@ -1,6 +1,22 @@
 const API_BASE_URL = `${window.location.protocol}//${window.location.hostname}:5000`;
 
 let sessionId = `session_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+let csrfToken: string | null = null;
+
+async function ensureCsrfToken(): Promise<string> {
+  if (csrfToken) return csrfToken;
+  const response = await fetch(`${API_BASE_URL}/api/auth/csrf-token`, {
+    credentials: "include",
+  });
+  if (response.ok) {
+    const data: { csrf_token?: string } = await response.json();
+    if (data.csrf_token) {
+      csrfToken = data.csrf_token;
+      return csrfToken;
+    }
+  }
+  return "";
+}
 
 export interface AuthenticatedUser {
   id: number;
@@ -41,7 +57,8 @@ export async function getCurrentUser(): Promise<AuthenticatedUser | null> {
     throw new ApiError(await getErrorMessage(response), response.status);
   }
 
-  const body: { authenticated: boolean; user: AuthenticatedUser | null } = await response.json();
+  const body: { authenticated: boolean; user: AuthenticatedUser | null; csrf_token?: string } = await response.json();
+  if (body.csrf_token) csrfToken = body.csrf_token;
   return body.authenticated ? body.user : null;
 }
 
@@ -57,7 +74,8 @@ export async function login(username: string, password: string): Promise<Authent
     throw new ApiError(await getErrorMessage(response), response.status);
   }
 
-  const body: { user: AuthenticatedUser } = await response.json();
+  const body: { user: AuthenticatedUser; csrf_token?: string } = await response.json();
+  if (body.csrf_token) csrfToken = body.csrf_token;
   return body.user;
 }
 
@@ -73,7 +91,8 @@ export async function adminLogin(username: string, password: string): Promise<Au
     throw new ApiError(await getErrorMessage(response), response.status);
   }
 
-  const body: { user: AuthenticatedUser } = await response.json();
+  const body: { user: AuthenticatedUser; csrf_token?: string } = await response.json();
+  if (body.csrf_token) csrfToken = body.csrf_token;
   return body.user;
 }
 
@@ -200,4 +219,218 @@ export async function checkHealth(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// ── Super Admin & Invitation APIs ───────────────────────────────────────────
+
+export interface AdminAccount {
+  id: number;
+  username: string;
+  full_name: string | null;
+  email: string | null;
+  role: string;
+  is_active: boolean;
+  created_by: string | null;
+  created_at: string | null;
+  last_login_at: string | null;
+}
+
+export interface AdminInvitation {
+  id: number;
+  full_name: string;
+  email: string;
+  invited_by: string | null;
+  status: string;
+  expires_at: string | null;
+  accepted_at: string | null;
+  created_at: string | null;
+}
+
+export interface SyncSource {
+  id: number;
+  name: string;
+  category: string;
+  source_url: string;
+  is_enabled: boolean;
+  check_interval_minutes: number;
+  last_checked_at: string | null;
+  last_status: string | null;
+  error_count: number;
+}
+
+export interface SyncHistoryItem {
+  id: number;
+  source_id: number | null;
+  source_name: string;
+  source_url: string;
+  docs_found: number;
+  docs_downloaded: number;
+  docs_updated: number;
+  status: string;
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface AuditLogItem {
+  id: number;
+  actor_username: string | null;
+  actor_role: string | null;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  details: Record<string, unknown> | null;
+  ip_address: string | null;
+  created_at: string | null;
+}
+
+export interface SyncReviewItem {
+  id: number;
+  target_table: string;
+  source_url: string | null;
+  change_type: string;
+  status: string;
+  summary: string;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  created_at: string | null;
+}
+
+async function superAdminFetch(path: string, options: RequestInit = {}): Promise<Response> {
+  const method = (options.method || "GET").toUpperCase();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...((options.headers as Record<string, string>) || {}),
+  };
+  if (method !== "GET" && method !== "HEAD") {
+    headers["X-CSRF-Token"] = await ensureCsrfToken();
+  }
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...options,
+    credentials: "include",
+    headers,
+  });
+  if (!response.ok) {
+    throw new ApiError(await getErrorMessage(response), response.status);
+  }
+  return response;
+}
+
+export async function listSuperAdminAdmins(search = ""): Promise<AdminAccount[]> {
+  const q = search ? `?search=${encodeURIComponent(search)}` : "";
+  const res = await superAdminFetch(`/api/super-admin/admins${q}`);
+  const data: { admins: AdminAccount[] } = await res.json();
+  return data.admins;
+}
+
+export async function updateAdminStatus(adminId: number, isActive: boolean): Promise<void> {
+  await superAdminFetch(`/api/super-admin/admins/${adminId}/status`, {
+    method: "PATCH",
+    body: JSON.stringify({ is_active: isActive }),
+  });
+}
+
+export async function listAdminInvitations(): Promise<AdminInvitation[]> {
+  const res = await superAdminFetch("/api/super-admin/admin-invitations");
+  const data: { invitations: AdminInvitation[] } = await res.json();
+  return data.invitations;
+}
+
+export async function createAdminInvitation(
+  fullName: string,
+  email: string,
+): Promise<{ email_delivered: boolean; delivery_message: string; dev_invitation_url?: string }> {
+  const res = await superAdminFetch("/api/super-admin/admin-invitations", {
+    method: "POST",
+    body: JSON.stringify({ full_name: fullName, email }),
+  });
+  const data: {
+    invitation: { email_delivered: boolean; delivery_message: string };
+    dev_invitation_url?: string;
+  } = await res.json();
+  return {
+    email_delivered: data.invitation.email_delivered,
+    delivery_message: data.invitation.delivery_message,
+    dev_invitation_url: data.dev_invitation_url,
+  };
+}
+
+export async function acceptAdminInvitation(
+  token: string,
+  username: string,
+  password: string,
+): Promise<{ message: string }> {
+  const res = await fetch(`${API_BASE_URL}/api/auth/accept-admin-invitation`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token, username, password }),
+  });
+  if (!res.ok) {
+    throw new ApiError(await getErrorMessage(res), res.status);
+  }
+  return res.json();
+}
+
+export async function getSuperAdminAuditLogs(limit = 50): Promise<AuditLogItem[]> {
+  const res = await superAdminFetch(`/api/super-admin/audit-logs?limit=${limit}`);
+  const data: { logs: AuditLogItem[] } = await res.json();
+  return data.logs;
+}
+
+export async function getSystemMonitoring(): Promise<Record<string, unknown>> {
+  const res = await superAdminFetch("/api/super-admin/system-monitoring");
+  return res.json();
+}
+
+export async function getSyncSources(): Promise<SyncSource[]> {
+  const res = await superAdminFetch("/api/admin/sync/sources");
+  const data: { sources: SyncSource[] } = await res.json();
+  return data.sources;
+}
+
+export async function getSyncHistory(limit = 20): Promise<SyncHistoryItem[]> {
+  const res = await superAdminFetch(`/api/admin/sync/history?limit=${limit}`);
+  const data: { history: SyncHistoryItem[] } = await res.json();
+  return data.history;
+}
+
+export async function runAllSync(): Promise<Record<string, unknown>> {
+  const res = await superAdminFetch("/api/admin/sync/run", { method: "POST" });
+  return res.json();
+}
+
+export async function runTablesSync(): Promise<Record<string, unknown>> {
+  const res = await superAdminFetch("/api/admin/sync/tables", { method: "POST" });
+  return res.json();
+}
+
+export async function runSourceSync(sourceId: number): Promise<Record<string, unknown>> {
+  const res = await superAdminFetch(`/api/super-admin/sync/sources/${sourceId}/run`, { method: "POST" });
+  return res.json();
+}
+
+export async function toggleSyncSource(sourceId: number, isEnabled: boolean): Promise<void> {
+  await superAdminFetch(`/api/super-admin/sync/sources/${sourceId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ is_enabled: isEnabled }),
+  });
+}
+
+export async function getSyncReviews(): Promise<SyncReviewItem[]> {
+  const res = await superAdminFetch("/api/super-admin/sync/reviews");
+  const data: { reviews: SyncReviewItem[] } = await res.json();
+  return data.reviews;
+}
+
+export async function approveSyncReview(reviewId: number): Promise<void> {
+  await superAdminFetch(`/api/super-admin/sync/reviews/${reviewId}/approve`, { method: "POST" });
+}
+
+export async function rejectSyncReview(reviewId: number): Promise<void> {
+  await superAdminFetch(`/api/super-admin/sync/reviews/${reviewId}/reject`, { method: "POST" });
+}
+
+export async function revertSyncReview(reviewId: number): Promise<void> {
+  await superAdminFetch(`/api/super-admin/sync/reviews/${reviewId}/revert`, { method: "POST" });
 }

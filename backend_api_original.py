@@ -18,6 +18,8 @@ Run once before starting:
 
 import os
 import sys
+import time
+import secrets
 
 # Windows UTF-8 stdout/stderr fix for console emojis
 if sys.platform == "win32":
@@ -66,6 +68,9 @@ NAV_IMAGES_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ca
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "campus_chat_secret_key_2026_supersecure")
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
+app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "false").lower() in ("true", "1", "yes")
 CORS(app, supports_credentials=True)
 app.register_blueprint(navigation_bp)   # registers /api/navigate endpoints
 
@@ -552,16 +557,17 @@ Respond with ONLY the JSON line, no explanation before or after."""
 
 # SQL_GEN_SYSTEM: used by llama3:8b to write the actual SQL query.
 # Separated from routing so the capable model handles all SQL complexity.
-SQL_GEN_SYSTEM = """You are a SQLite expert for the VJTI campus database.
-Write ONE valid SQLite SELECT query. Output ONLY the raw SQL — no markdown fences, no explanation, no preamble.
+SQL_GEN_SYSTEM = """You are a PostgreSQL expert for the VJTI campus database.
+Write ONE valid PostgreSQL SELECT query. Output ONLY the raw SQL — no markdown fences, no explanation, no preamble.
 
 DATABASE SCHEMA:
 - faculty(name, department, designation, email, aliases)
-- cutoffs(year, branch, category, percentile)
-- programs(program_name, level, department, intake, duration_years)
+- cutoffs(year INTEGER, branch TEXT, category TEXT, percentile DOUBLE PRECISION)
+- programs(program_name TEXT, level TEXT, department TEXT, intake INTEGER, duration_years INTEGER)
 
 CRITICAL RULES:
-1. Use LIKE '%keyword%' for ALL string comparisons — NEVER use = for text.
+1. Use ILIKE '%keyword%' (or LIKE) for string comparisons — NEVER use = for text except level. NEVER use LIKE on integer columns like year (use year = 2024 or year IN (2024, 2025)).
+2. NEVER reference columns that do not exist in the table (e.g. cutoffs does NOT have program_name or level).
 2. SYNONYM MAPPING:
    - 'IT' or 'Information Technology' → department/branch LIKE '%Information Technology%'
    - 'EXTC' or 'ENTC' or 'Telecom' → LIKE '%Electronics & Telecom%'
@@ -1200,7 +1206,7 @@ def _generate_sql(user_message: str, intent_hint: str) -> str:
     sql_prompt = (
         f"User question: \"{user_message}\"\n"
         f"Intent hint from router: {intent_hint}\n\n"
-        f"Write the SQLite query now:"
+        f"Write the PostgreSQL query now:"
     )
     print(f"   ✍️  Asking {RESPONSE_MODEL} to write SQL...")
     sql_response = response_llm.invoke([
@@ -1655,18 +1661,107 @@ def _run_routing(user_message: str, chat_history: list):
 
 # ── Authentication and RBAC (Day 5–7) ─────────────────────────────────────────
 REQUIRE_AUTH = os.environ.get("REQUIRE_AUTH", "true").lower() in ("true", "1", "yes")
+_rate_limit_buckets = {}
+
+
+def check_rate_limit(scope: str, limit: int = 10, window_seconds: int = 300, identifier: str = ""):
+    """Simple sliding-window rate limiter for auth endpoints (Redis or in-memory fallback)."""
+    ip_addr = request.remote_addr or "unknown"
+    key = f"campus_chat:ratelimit:{scope}:{ip_addr}:{identifier}"
+    now = time.time()
+
+    rc = globals().get("redis_conn")
+    if rc:
+        try:
+            count = rc.incr(key)
+            if count == 1:
+                rc.expire(key, window_seconds)
+            if count > limit:
+                return jsonify({
+                    "error": "Too Many Requests",
+                    "message": "Too many attempts. Please wait a few minutes and try again.",
+                }), 429
+            return None
+        except Exception:
+            pass
+
+    bucket = _rate_limit_buckets.get(key, [])
+    bucket = [ts for ts in bucket if now - ts < window_seconds]
+    if len(bucket) >= limit:
+        _rate_limit_buckets[key] = bucket
+        return jsonify({
+            "error": "Too Many Requests",
+            "message": "Too many attempts. Please wait a few minutes and try again.",
+        }), 429
+    bucket.append(now)
+    _rate_limit_buckets[key] = bucket
+    return None
+
+
+def get_or_create_csrf_token() -> str:
+    """Return the per-session CSRF token, creating one if needed."""
+    token = session.get("csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+    return token
+
+
+def validate_csrf_request():
+    """Validate X-CSRF-Token header against session csrf_token for state-changing requests."""
+    if os.environ.get("CSRF_ENABLED", "true").lower() not in ("true", "1", "yes"):
+        return None
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return None
+    # Only enforce CSRF when authenticated via session cookie
+    if not session.get("user_id"):
+        return None
+    expected = session.get("csrf_token")
+    provided = request.headers.get("X-CSRF-Token", "").strip()
+    if not expected or not provided or not secrets.compare_digest(expected, provided):
+        return jsonify({
+            "error": "Forbidden",
+            "message": "Invalid or missing CSRF token.",
+        }), 403
+    return None
+
 
 def get_current_user():
-    """Resolve the currently authenticated user from Flask session or headers."""
-    # 1. Check Flask session cookie
+    """Resolve the currently authenticated active user from Flask session or headers."""
+    # 1. Check Flask session cookie and verify active status in PostgreSQL
     user_id = session.get("user_id")
     if user_id:
-        return {
-            "id": user_id,
-            "username": session.get("username"),
-            "role": session.get("role"),
-            "email": session.get("email"),
-        }
+        conn = None
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, username, role, email, full_name, is_active FROM users WHERE id = %s;",
+                (user_id,),
+            )
+            row = cur.fetchone()
+            cur.close()
+            if not row or not row[5]:
+                session.clear()
+                return None
+            return {
+                "id": row[0],
+                "username": row[1],
+                "role": row[2],
+                "email": row[3],
+                "full_name": row[4],
+                "is_active": bool(row[5]),
+            }
+        except Exception:
+            return {
+                "id": user_id,
+                "username": session.get("username"),
+                "role": session.get("role"),
+                "email": session.get("email"),
+            }
+        finally:
+            if conn:
+                conn.close()
 
     # 2. X-Username header for programmatic/API testing
     header_user = request.headers.get("X-Username")
@@ -1675,11 +1770,21 @@ def get_current_user():
         try:
             conn = get_db_connection()
             cur = conn.cursor()
-            cur.execute("SELECT id, username, role, email FROM users WHERE username = %s;", (header_user,))
+            cur.execute(
+                "SELECT id, username, role, email, full_name, is_active FROM users WHERE username = %s;",
+                (header_user,),
+            )
             row = cur.fetchone()
             cur.close()
-            if row:
-                return {"id": row[0], "username": row[1], "role": row[2], "email": row[3]}
+            if row and row[5]:
+                return {
+                    "id": row[0],
+                    "username": row[1],
+                    "role": row[2],
+                    "email": row[3],
+                    "full_name": row[4],
+                    "is_active": bool(row[5]),
+                }
         except Exception:
             pass
         finally:
@@ -1688,7 +1793,7 @@ def get_current_user():
 
     # 3. If REQUIRE_AUTH is explicitly disabled, provide demo student fallback
     if not REQUIRE_AUTH:
-        return {"id": 0, "username": "guest_student", "role": "student", "email": "guest@vjti.ac.in"}
+        return {"id": 0, "username": "guest_student", "role": "student", "email": "guest@vjti.ac.in", "is_active": True}
 
     return None
 
@@ -1732,7 +1837,7 @@ def login_required(f):
 
 
 def role_required(*allowed_roles):
-    """Decorator requiring specific role(s) (e.g. 'admin', 'faculty', 'student')."""
+    """Decorator requiring specific role(s) (e.g. 'super_admin', 'admin', 'faculty', 'student')."""
     def decorator(f):
         @wraps(f)
         def decorated_function(*args, **kwargs):
@@ -1742,10 +1847,15 @@ def role_required(*allowed_roles):
                     "error": "Unauthorized",
                     "message": "Authentication required. Please log in first."
                 }), 401
-            if user.get("role") not in allowed_roles:
+            user_role = user.get("role")
+            # Super Admin inherits all Admin permissions
+            effective_allowed = set(allowed_roles)
+            if "admin" in effective_allowed:
+                effective_allowed.add("super_admin")
+            if user_role not in effective_allowed:
                 return jsonify({
                     "error": "Forbidden",
-                    "message": f"Access denied. Requires one of roles: {list(allowed_roles)} (current role: {user.get('role')})"
+                    "message": f"Access denied. Requires one of roles: {list(allowed_roles)} (current role: {user_role})"
                 }), 403
             return f(*args, **kwargs)
         return decorated_function
@@ -1763,6 +1873,16 @@ init_admin_api(
 )
 app.register_blueprint(admin_bp)
 print("[Week4] Admin blueprint registered (/api/admin/* and /api/cache/prefetch/*).")
+
+from super_admin_api import super_admin_bp, init_super_admin_api
+init_super_admin_api(
+    doc_mgr=document_manager_w4,
+    sync_svc=sync_service_w4,
+    cachemind_inst=cachemind,
+    vector_db_inst=vector_db,
+)
+app.register_blueprint(super_admin_bp)
+print("[SuperAdmin] Super Admin blueprint registered (/api/super-admin/* and /api/auth/accept-admin-invitation).")
 
 # ── Authentication Endpoints ──
 
@@ -1829,6 +1949,10 @@ def auth_login():
     username = data.get("username", "").strip()
     password = data.get("password", "").strip()
 
+    rate_err = check_rate_limit("login", limit=15, window_seconds=300, identifier=username)
+    if rate_err:
+        return rate_err
+
     if not username or not password:
         return jsonify({"error": "Username and password required"}), 400
 
@@ -1836,31 +1960,43 @@ def auth_login():
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        cur.execute("SELECT id, username, password_hash, role, email FROM users WHERE username = %s;", (username,))
+        cur.execute("SELECT id, username, password_hash, role, email, full_name, is_active FROM users WHERE username = %s;", (username,))
         row = cur.fetchone()
-        cur.close()
 
         if not row:
+            cur.close()
             return jsonify({"error": "Invalid username or password"}), 401
 
-        user_id, uname, p_hash, role, email = row
+        user_id, uname, p_hash, role, email, full_name, is_active = row
         if not check_password_hash(p_hash, password):
+            cur.close()
             return jsonify({"error": "Invalid username or password"}), 401
+
+        if not is_active:
+            cur.close()
+            return jsonify({"error": "Account is deactivated. Contact a Super Admin."}), 403
+
+        cur.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = %s;", (user_id,))
+        conn.commit()
+        cur.close()
 
         # Establish server-side Flask session
         session["user_id"] = user_id
         session["username"] = uname
         session["role"] = role
         session["email"] = email
+        csrf_token = get_or_create_csrf_token()
 
         return jsonify({
             "status": "success",
             "message": "Logged in successfully",
+            "csrf_token": csrf_token,
             "user": {
                 "id": user_id,
                 "username": uname,
                 "role": role,
-                "email": email
+                "email": email,
+                "full_name": full_name,
             }
         }), 200
     except Exception as e:
@@ -1872,10 +2008,14 @@ def auth_login():
 
 @app.route("/api/auth/admin-login", methods=["POST"])
 def auth_admin_login():
-    """Dedicated administrator login endpoint: rejects non-admin roles with 403."""
+    """Dedicated administrator login endpoint: accepts admin and super_admin; rejects others with 403."""
     data = request.json or {}
     username = data.get("username", "").strip()
     password = data.get("password", "").strip()
+
+    rate_err = check_rate_limit("admin_login", limit=10, window_seconds=300, identifier=username)
+    if rate_err:
+        return rate_err
 
     if not username or not password:
         return jsonify({"error": "Username and password required"}), 400
@@ -1885,35 +2025,50 @@ def auth_admin_login():
         conn = get_db_connection()
         cur = conn.cursor()
         cur.execute(
-            "SELECT id, username, password_hash, role, email FROM users WHERE username = %s;",
+            "SELECT id, username, password_hash, role, email, full_name, is_active FROM users WHERE username = %s;",
             (username,),
         )
         row = cur.fetchone()
-        cur.close()
 
         if not row or not check_password_hash(row[2], password):
+            cur.close()
             return jsonify({"error": "Invalid username or password"}), 401
 
-        user_id, uname, _, role, email = row
-        if role != "admin":
+        user_id, uname, _, role, email, full_name, is_active = row
+        if role not in ("admin", "super_admin"):
+            cur.close()
             return jsonify({
                 "error": "Forbidden",
                 "message": "Administrator privileges are required to sign in here.",
             }), 403
 
+        if not is_active:
+            cur.close()
+            return jsonify({
+                "error": "Forbidden",
+                "message": "This administrator account has been deactivated.",
+            }), 403
+
+        cur.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = %s;", (user_id,))
+        conn.commit()
+        cur.close()
+
         session["user_id"] = user_id
         session["username"] = uname
         session["role"] = role
         session["email"] = email
+        csrf_token = get_or_create_csrf_token()
 
         return jsonify({
             "status": "success",
             "message": "Admin logged in successfully",
+            "csrf_token": csrf_token,
             "user": {
                 "id": user_id,
                 "username": uname,
                 "role": role,
                 "email": email,
+                "full_name": full_name,
             },
         }), 200
     except Exception as e:
@@ -1930,12 +2085,22 @@ def auth_logout():
     return jsonify({"status": "success", "message": "Logged out successfully"}), 200
 
 
+@app.route("/api/auth/csrf-token", methods=["GET"])
+def auth_csrf_token():
+    """Return a per-session CSRF token for authenticated state-changing requests."""
+    return jsonify({"csrf_token": get_or_create_csrf_token()}), 200
+
+
 @app.route("/api/auth/me", methods=["GET"])
 def auth_me():
     """Return currently authenticated user information."""
     user = get_current_user()
     if user:
-        return jsonify({"authenticated": True, "user": user}), 200
+        return jsonify({
+            "authenticated": True,
+            "user": user,
+            "csrf_token": get_or_create_csrf_token(),
+        }), 200
     return jsonify({"authenticated": False, "user": None}), 200
 
 
@@ -2353,6 +2518,154 @@ def _placements_response(user_message: str):
     return None
 
 
+def _try_cutoffs_response(user_message: str):
+    """Fast deterministic lookup for VJTI MHT-CET cutoff queries without LLM latency."""
+    normalized = _normalize_lookup_text(user_message)
+    if not any(term in normalized for term in ("cutoff", "cut off", "cut-off")):
+        return None
+
+    years = [int(y) for y in re.findall(r"\b(202[0-9])\b", normalized)]
+    branch_map = [
+        (("computer", "cse", "cs "), "Computer"),
+        (("information technology", " it "), "Information Technology"),
+        (("extc", "entc", "telecom", "telecommunication"), "Electronics & Telecom"),
+        (("electronics",), "Electronics"),
+        (("electrical",), "Electrical"),
+        (("mechanical", "mech"), "Mechanical"),
+        (("civil",), "Civil"),
+        (("production", "prod"), "Production"),
+        (("textile",), "Textile"),
+    ]
+    matched_branch = None
+    padded = f" {normalized} "
+    for keys, val in branch_map:
+        if any(k in padded for k in keys):
+            matched_branch = val
+            break
+
+    cat_map = [
+        (("gopens", "open", "general"), "GOPENS"),
+        (("lopens", "ladies open"), "LOPENS"),
+        (("gobcs", "obc"), "GOBCS"),
+        (("gscs", " sc "), "GSCS"),
+        (("gsts", " st "), "GSTS"),
+        (("ews",), "EWS"),
+    ]
+    matched_cat = None
+    for keys, val in cat_map:
+        if any(k in padded for k in keys):
+            matched_cat = val
+            break
+
+    clauses = []
+    params = []
+    if years:
+        clauses.append("year = ANY(%s)")
+        params.append(years)
+    if matched_branch:
+        clauses.append("branch ILIKE %s")
+        params.append(f"%{matched_branch}%")
+    if matched_cat:
+        clauses.append("category ILIKE %s")
+        params.append(f"%{matched_cat}%")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = (
+        f"SELECT year, branch, category, percentile "
+        f"FROM cutoffs {where_sql} "
+        f"ORDER BY year DESC, percentile DESC, branch ASC LIMIT 40"
+    )
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(sql, tuple(params))
+                rows = cursor.fetchall()
+    except Exception as error:
+        print(f"⚠️ Fast cutoff lookup failed: {error}")
+        return None
+
+    if not rows:
+        return None
+
+    lines = [
+        f"- **{yr}** | {br} | `{cat}`: **{pct:.2f}%ile**"
+        for yr, br, cat, pct in rows
+    ]
+    return {
+        "reply": f"Here are the VJTI cutoff percentiles ({len(rows)} record(s)):\n" + "\n".join(lines)
+    }
+
+
+def _try_programs_response(user_message: str):
+    """Fast deterministic lookup for VJTI program intake/duration queries without LLM latency."""
+    normalized = _normalize_lookup_text(user_message)
+    if not any(term in normalized for term in ("intake", "seats", "seat matrix", "programs", "courses", "branches offered")):
+        return None
+
+    padded = f" {normalized} "
+    level_filter = None
+    if any(k in padded for k in (" b tech ", " b.tech ", " btech ", " undergraduate ", " ug ")):
+        level_filter = "Undergraduate"
+    elif any(k in padded for k in (" m tech ", " m.tech ", " mtech ", " postgraduate ", " pg ", " mca ")):
+        level_filter = "Postgraduate"
+    elif " diploma " in padded:
+        level_filter = "Diploma"
+
+    dept_map = [
+        (("computer", "cse", "cs "), "Computer"),
+        (("information technology", " it "), "Information Technology"),
+        (("extc", "entc", "telecom"), "Telecom"),
+        (("electronics",), "Electronics"),
+        (("electrical",), "Electrical"),
+        (("mechanical", "mech"), "Mechanical"),
+        (("civil",), "Civil"),
+        (("production", "prod"), "Production"),
+        (("textile",), "Textile"),
+        (("structural",), "Structural"),
+        (("mca",), "MCA"),
+    ]
+    matched_dept = None
+    for keys, val in dept_map:
+        if any(k in padded for k in keys):
+            matched_dept = val
+            break
+
+    clauses = []
+    params = []
+    if level_filter:
+        clauses.append("level = %s")
+        params.append(level_filter)
+    if matched_dept:
+        clauses.append("(program_name ILIKE %s OR department ILIKE %s)")
+        params.extend([f"%{matched_dept}%", f"%{matched_dept}%"])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = (
+        f"SELECT program_name, level, intake, duration_years "
+        f"FROM programs {where_sql} "
+        f"ORDER BY level ASC, program_name ASC LIMIT 60"
+    )
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(sql, tuple(params))
+                rows = cursor.fetchall()
+    except Exception as error:
+        print(f"⚠️ Fast program lookup failed: {error}")
+        return None
+
+    if not rows:
+        return None
+
+    lines = [
+        f"- **{name}** ({lvl}) — Intake: **{intake}** seats, Duration: {dur} years"
+        for name, lvl, intake, dur in rows
+    ]
+    return {
+        "reply": f"Here are the VJTI programs and sanctioned intakes ({len(rows)} record(s)):\n" + "\n".join(lines)
+    }
+
+
 @app.route("/api/faculty", methods=["GET"])
 def faculty_directory_endpoint():
     """Public in-app faculty directory backed by PostgreSQL."""
@@ -2653,6 +2966,15 @@ def chat_endpoint():
         resp_data["cached"] = False
         return jsonify(resp_data)
 
+    fast_sql_resp = _try_cutoffs_response(user_message) or _try_programs_response(user_message)
+    if fast_sql_resp is not None:
+        chat_history.append(HumanMessage(content=user_message))
+        chat_history.append(AIMessage(content=fast_sql_resp["reply"]))
+        _trim_history(session_id, chat_history)
+        cachemind.store(user_message, fast_sql_resp)
+        fast_sql_resp["cached"] = False
+        return jsonify(fast_sql_resp)
+
     response_sys = SystemMessage(content=RESPONSE_SYSTEM)
     chat_history.append(HumanMessage(content=user_message))
 
@@ -2924,6 +3246,17 @@ def chat_stream_endpoint():
                 done_fac["faculty"] = faculty_rows
             cachemind.store(user_message, store_fac)
             yield f"data: {json.dumps(done_fac)}\n\n"
+            return
+
+        fast_sql_resp = _try_cutoffs_response(user_message) or _try_programs_response(user_message)
+        if fast_sql_resp is not None:
+            reply_fast = fast_sql_resp["reply"]
+            chat_history.append(AIMessage(content=reply_fast))
+            _trim_history(session_id, chat_history)
+            for word in reply_fast.split(" "):
+                yield f"data: {json.dumps({'token': word + ' '})}\n\n"
+            cachemind.store(user_message, fast_sql_resp)
+            yield f"data: {json.dumps({'done': True, 'cached': False, 'final_reply': reply_fast})}\n\n"
             return
 
         route_type, arg1, arg2 = _run_routing(user_message, chat_history)

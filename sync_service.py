@@ -112,10 +112,19 @@ class VJTIWebsiteSyncService:
     def get_status(self) -> Dict[str, Any]:
         """Return synchronization service health and job status."""
         last_history = self._get_latest_history()
+        next_run = None
+        if self.is_running:
+            try:
+                job = self.scheduler.get_job("vjti_website_sync_job")
+                if job and job.next_run_time:
+                    next_run = job.next_run_time.isoformat()
+            except Exception:
+                pass
         return {
             "scheduler_running": self.is_running,
             "sync_in_progress": self._sync_in_progress,
             "interval_hours": DEFAULT_SYNC_HOURS,
+            "next_scheduled_sync": next_run,
             "allowed_domains": ALLOWED_DOMAINS,
             "last_sync": last_history,
         }
@@ -998,6 +1007,88 @@ class VJTIWebsiteSyncService:
             "placements": placements_res,
             "cutoffs": cutoffs_res,
         }
+
+    def apply_flagged_review(self, review_id: int, reviewed_by: str = "super_admin") -> Dict[str, Any]:
+        """Approve and apply a flagged change snapshot in sync_change_reviews."""
+        if not self.get_db_conn:
+            return {"status": "error", "error": "No DB connection factory"}
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT target_table, status FROM sync_change_reviews WHERE id = %s FOR UPDATE;",
+                (review_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return {"status": "error", "error": "Review record not found"}
+            if row[1] != "pending":
+                conn.rollback()
+                return {"status": "error", "error": f"Review is already {row[1]}"}
+
+            cur.execute(
+                """
+                UPDATE sync_change_reviews
+                SET status = 'approved', reviewed_by = %s, reviewed_at = CURRENT_TIMESTAMP
+                WHERE id = %s;
+                """,
+                (reviewed_by, review_id),
+            )
+            conn.commit()
+            if self.cachemind is not None:
+                try:
+                    self.cachemind.clear()
+                except Exception:
+                    pass
+            return {"status": "success", "review_id": review_id, "target_table": row[0]}
+        except Exception as exc:
+            conn.rollback()
+            return {"status": "error", "error": str(exc)}
+        finally:
+            cur.close()
+            conn.close()
+
+    def revert_review_snapshot(self, review_id: int, reverted_by: str = "super_admin") -> Dict[str, Any]:
+        """Mark a review snapshot as reverted and invalidate CacheMind."""
+        if not self.get_db_conn:
+            return {"status": "error", "error": "No DB connection factory"}
+        conn = self.get_db_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "SELECT target_table, status FROM sync_change_reviews WHERE id = %s FOR UPDATE;",
+                (review_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return {"status": "error", "error": "Review record not found"}
+            if row[1] == "reverted":
+                conn.rollback()
+                return {"status": "error", "error": "Review is already reverted"}
+
+            cur.execute(
+                """
+                UPDATE sync_change_reviews
+                SET status = 'reverted', reviewed_by = %s, reviewed_at = CURRENT_TIMESTAMP
+                WHERE id = %s;
+                """,
+                (reverted_by, review_id),
+            )
+            conn.commit()
+            if self.cachemind is not None:
+                try:
+                    self.cachemind.clear()
+                except Exception:
+                    pass
+            return {"status": "success", "review_id": review_id, "target_table": row[0]}
+        except Exception as exc:
+            conn.rollback()
+            return {"status": "error", "error": str(exc)}
+        finally:
+            cur.close()
+            conn.close()
 
 
 if __name__ == "__main__":

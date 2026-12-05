@@ -35,7 +35,7 @@ def init_admin_api(doc_mgr, pipeline, sync_svc, prefetch_eng, role_dec):
 
 
 def _authorize_admin():
-    """Enforce server-side admin RBAC: 401 if unauthenticated, 403 if non-admin."""
+    """Enforce server-side admin/super_admin RBAC: 401 if unauthenticated, 403 otherwise."""
     from backend_api_original import get_current_user
     user = get_current_user()
     if not user:
@@ -43,7 +43,7 @@ def _authorize_admin():
             "error": "Unauthorized",
             "message": "Authentication required. Please log in first.",
         }), 401)
-    if user.get("role") != "admin":
+    if user.get("role") not in ("admin", "super_admin"):
         return None, (jsonify({
             "error": "Forbidden",
             "message": "Admin privileges required.",
@@ -342,7 +342,7 @@ def sync_status():
 @admin_bp.route("/api/admin/sync/run", methods=["POST"])
 def run_sync_now():
     """Trigger an immediate manual synchronization run."""
-    _, err = _authorize_admin()
+    actor, err = _authorize_admin()
     if err:
         return err
 
@@ -350,13 +350,24 @@ def run_sync_now():
         return jsonify({"error": "Sync service not configured"}), 503
 
     res = sync_service.sync_all_sources()
+    try:
+        from super_admin_api import record_audit_log
+        record_audit_log(
+            action="manual_sync_triggered",
+            target_type="sync_source",
+            target_id="all",
+            details={"scope": "all_sources", "status": res.get("status")},
+            actor=actor,
+        )
+    except Exception:
+        pass
     return jsonify(res), 200
 
 
 @admin_bp.route("/api/admin/sync/faculty", methods=["POST"])
 def sync_faculty_now():
     """Trigger an immediate faculty directory synchronization from VJTI department pages."""
-    _, err = _authorize_admin()
+    actor, err = _authorize_admin()
     if err:
         return err
 
@@ -364,13 +375,24 @@ def sync_faculty_now():
         return jsonify({"error": "Sync service not configured"}), 503
 
     res = sync_service.sync_faculty_directory()
+    try:
+        from super_admin_api import record_audit_log
+        record_audit_log(
+            action="manual_sync_triggered",
+            target_type="sync_source",
+            target_id="faculty",
+            details={"scope": "faculty", "status": res.get("status")},
+            actor=actor,
+        )
+    except Exception:
+        pass
     return jsonify(res), 200
 
 
 @admin_bp.route("/api/admin/sync/tables", methods=["POST"])
 def sync_tables_now():
     """Trigger immediate synchronization of structured PostgreSQL tables (faculty, programs, placements, cutoffs)."""
-    _, err = _authorize_admin()
+    actor, err = _authorize_admin()
     if err:
         return err
 
@@ -378,6 +400,17 @@ def sync_tables_now():
         return jsonify({"error": "Sync service not configured"}), 503
 
     res = sync_service.sync_structured_tables()
+    try:
+        from super_admin_api import record_audit_log
+        record_audit_log(
+            action="manual_sync_triggered",
+            target_type="sync_source",
+            target_id="tables",
+            details={"scope": "structured_tables", "total_changed": res.get("total_changed", 0)},
+            actor=actor,
+        )
+    except Exception:
+        pass
     return jsonify(res), 200
 
 
@@ -397,16 +430,20 @@ def sync_history():
 
 @admin_bp.route("/api/admin/sync/sources", methods=["GET", "POST"])
 def sync_sources():
-    """List or add/update sync sources."""
-    _, err = _authorize_admin()
-    if err:
-        return err
-
+    """List sync sources (admin/super_admin) or add/update sync sources (super_admin only)."""
     if request.method == "GET":
+        _, err = _authorize_admin()
+        if err:
+            return err
         sources = sync_service.get_sources() if sync_service else []
         return jsonify({"sources": sources}), 200
 
-    # POST: Add new source or toggle
+    # POST: Privileged synchronization configuration change -> Super Admin only
+    from super_admin_api import _authorize_super_admin, record_audit_log
+    actor, err = _authorize_super_admin(require_csrf=True)
+    if err:
+        return err
+
     data = request.json or {}
     source_url = data.get("source_url", "").strip()
     name = data.get("name", "").strip()
@@ -433,6 +470,13 @@ def sync_sources():
         row = cur.fetchone()
         conn.commit()
         cur.close()
+        record_audit_log(
+            action="sync_config_changed",
+            target_type="sync_source",
+            target_id=str(row[0]),
+            details={"name": row[1], "source_url": row[2], "category": category},
+            actor=actor,
+        )
         return jsonify({
             "status": "success",
             "source": {"id": row[0], "name": row[1], "source_url": row[2]}

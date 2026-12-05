@@ -18,7 +18,9 @@ const AdminLogin = () => {
   useEffect(() => {
     getCurrentUser()
       .then((user) => {
-        if (user?.role === "admin") {
+        if (user?.role === "super_admin") {
+          navigate("/super-admin", { replace: true });
+        } else if (user?.role === "admin") {
           navigate("/", { replace: true });
         }
       })
@@ -33,13 +35,13 @@ const AdminLogin = () => {
     setIsSubmitting(true);
     try {
       const user = await adminLogin(username.trim(), password);
-      if (user.role !== "admin") {
+      if (user.role !== "admin" && user.role !== "super_admin") {
         setErrorMessage("Administrator privileges are required to sign in here.");
         return;
       }
       setPassword("");
-      toast.success(`Signed in as admin (${user.username}).`);
-      navigate("/", { replace: true });
+      toast.success(`Signed in as ${user.role} (${user.username}).`);
+      navigate(user.role === "super_admin" ? "/super-admin" : "/", { replace: true });
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Administrator login failed.";
       setErrorMessage(msg);
