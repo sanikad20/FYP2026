@@ -20,6 +20,7 @@ import {
   type CampusMapAction,
   type ExternalLink as ExternalLinkType,
   type FacultyRecord,
+  type PlacementRecord,
   type AuthenticatedUser,
   type NavigationData,
 } from "@/lib/chatApi";
@@ -36,6 +37,7 @@ interface Message {
   navigation?: NavigationData;
   externalLink?: ExternalLinkType;
   faculty?: FacultyRecord[];
+  placements?: PlacementRecord[];
 }
 
 const buildPdfUrl = (filename: string, filepath?: string) => {
@@ -242,6 +244,18 @@ const Index = () => {
             content: response.reply,
             isUser: false,
             navigation: response.navigation,
+          },
+        ]);
+      } else if (response.placements && response.placements.length > 0) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: (Date.now() + 1).toString(),
+            sender: "bot",
+            type: "placements",
+            content: `${response.placements?.length ?? 0} placement records found:`,
+            timestamp: new Date(),
+            placements: response.placements,
           },
         ]);
       } else if (response.faculty && response.faculty.length > 0) {
@@ -460,6 +474,41 @@ const Index = () => {
                       return <FacultyCarousel key={message.id} />;
                     }
                     if (message.type === "placements") {
+                      if (message.placements && message.placements.length > 0) {
+                        return (
+                          <div key={message.id} className="w-full max-w-4xl rounded-xl border bg-card p-4 shadow-sm">
+                            <div className="mb-3 flex items-center justify-between">
+                              <h3 className="text-sm font-semibold">
+                                {message.content || `Placement Records (${message.placements.length})`}
+                              </h3>
+                            </div>
+                            <div className="max-h-80 overflow-auto rounded-md border">
+                              <table className="w-full text-left text-xs">
+                                <thead className="sticky top-0 bg-muted">
+                                  <tr>
+                                    <th className="px-3 py-2 font-semibold">Year</th>
+                                    <th className="px-3 py-2 font-semibold">Branch</th>
+                                    <th className="px-3 py-2 font-semibold">Highest CTC (LPA)</th>
+                                    <th className="px-3 py-2 font-semibold">Students Placed</th>
+                                    <th className="px-3 py-2 font-semibold">Scope</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y">
+                                  {message.placements.map((row, idx) => (
+                                    <tr key={`${row.year}-${row.branch}-${idx}`} className="hover:bg-muted/50">
+                                      <td className="px-3 py-2 font-medium">{row.year ?? "—"}</td>
+                                      <td className="px-3 py-2">{row.branch}</td>
+                                      <td className="px-3 py-2">{row.package_lpa !== null ? `${row.package_lpa} LPA` : "—"}</td>
+                                      <td className="px-3 py-2">{row.students_placed ?? "—"}</td>
+                                      <td className="px-3 py-2 text-muted-foreground">{row.company}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        );
+                      }
                       return <PlacementChart key={message.id} />;
                     }
                     if (message.type === "navigation" && message.navigation) {

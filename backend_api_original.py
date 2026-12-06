@@ -2510,8 +2510,19 @@ def _placements_response(user_message: str):
             f"{count if count is not None else 'student count not listed'} students placed"
             for year, company, branch, package, count in rows
         ]
+        structured = [
+            {
+                "year": year,
+                "company": company or "On-Campus Overall",
+                "branch": branch or "—",
+                "package_lpa": float(package) if package is not None else None,
+                "students_placed": int(count) if count is not None else None,
+            }
+            for year, company, branch, package, count in rows
+        ]
         return {
             "reply": "Placement records found in the campus database:\n" + "\n".join(details),
+            "placements": structured,
         }
 
     # Table is empty or unavailable: fall through to pdf_search() + local document RAG (Placement Policy.pdf)

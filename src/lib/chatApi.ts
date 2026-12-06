@@ -169,6 +169,14 @@ export interface FacultyRecord {
   email: string;
 }
 
+export interface PlacementRecord {
+  year: number | null;
+  company: string;
+  branch: string;
+  package_lpa: number | null;
+  students_placed: number | null;
+}
+
 export interface ChatResponse {
   reply: string;
   source_file?: string;
@@ -181,6 +189,7 @@ export interface ChatResponse {
   map_action?: CampusMapAction;
   external_link?: ExternalLink;
   faculty?: FacultyRecord[];
+  placements?: PlacementRecord[];
   route?: {
     start: string;
     end: string;
