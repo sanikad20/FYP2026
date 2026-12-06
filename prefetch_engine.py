@@ -215,6 +215,9 @@ class PredictivePrefetchEngine:
         Given the current query, predict the most likely next query and confidence score.
         Returns (predicted_query_text, confidence) or None.
         """
+        if not self.enabled:
+            return None
+
         self.metrics["predictions_attempted"] += 1
         norm_curr = normalize_query(current_query)
         c_hash = hash_query(norm_curr)
@@ -222,10 +225,18 @@ class PredictivePrefetchEngine:
         with self._lock:
             candidates = self._transitions.get(c_hash, {})
             if not candidates:
+                print(
+                    f"🔮 [Prefetch Diag] query={norm_curr!r} hash={c_hash} | "
+                    f"transition_found=False | rejected_reason=no_transitions_for_query"
+                )
                 return None
 
             total_transitions = sum(item["count"] for item in candidates.values())
             if total_transitions == 0:
+                print(
+                    f"🔮 [Prefetch Diag] query={norm_curr!r} hash={c_hash} | "
+                    f"transition_found=False | rejected_reason=zero_total_count"
+                )
                 return None
 
             # Find candidate with highest frequency
@@ -244,7 +255,19 @@ class PredictivePrefetchEngine:
             confidence = best_count / float(total_transitions)
             if confidence >= self.confidence_threshold:
                 self.metrics["predictions_made"] += 1
+                print(
+                    f"🔮 [Prefetch Diag] query={norm_curr!r} | transition_found=True | "
+                    f"candidate={best_text!r} | count={best_count}/{total_transitions} | "
+                    f"confidence={confidence:.4f} >= threshold={self.confidence_threshold:.2f} | ACCEPTED"
+                )
                 return (best_text, round(confidence, 4))
+
+            print(
+                f"🔮 [Prefetch Diag] query={norm_curr!r} | transition_found=True | "
+                f"candidate={best_text!r} | count={best_count}/{total_transitions} | "
+                f"confidence={confidence:.4f} < threshold={self.confidence_threshold:.2f} | "
+                f"rejected_reason=below_threshold"
+            )
 
         return None
 
@@ -270,17 +293,26 @@ class PredictivePrefetchEngine:
         pred_hash = hash_query(predicted_query)
 
         # 1. Loop prevention: check if session already prefetched this query recently
+        masked_sid = f"***{session_id[-4:]}" if session_id and len(session_id) > 4 else "***"
         with self._lock:
             recent_prefetches = self._session_prefetches.setdefault(session_id, set())
             if pred_hash in recent_prefetches:
+                print(
+                    f"🔮 [Prefetch Diag] session={masked_sid} | candidate={predicted_query!r} | "
+                    f"rejected_reason=already_prefetched_in_session"
+                )
                 return None
 
-        # 2. Check if already cached in CacheMind
+        # 2. Check if already cached in CacheMind (without polluting user hit/miss stats)
         if self.cachemind:
             try:
-                is_hit, _, _, _, _ = self.cachemind.lookup(predicted_query)
+                is_hit, _, _, _, _ = self.cachemind.lookup(predicted_query, record_stats=False)
                 if is_hit:
                     self.metrics["prefetches_skipped_cached"] += 1
+                    print(
+                        f"🔮 [Prefetch Diag] session={masked_sid} | candidate={predicted_query!r} | "
+                        f"rejected_reason=already_cached"
+                    )
                     return None
             except Exception:
                 pass
@@ -294,6 +326,10 @@ class PredictivePrefetchEngine:
 
             if self._minute_prefetch_count >= self.budget_per_minute:
                 self.metrics["prefetches_skipped_budget"] += 1
+                print(
+                    f"🔮 [Prefetch Diag] session={masked_sid} | candidate={predicted_query!r} | "
+                    f"rejected_reason=budget_exceeded"
+                )
                 return None
 
             self._minute_prefetch_count += 1
@@ -326,9 +362,9 @@ class PredictivePrefetchEngine:
         """
         t0 = time.time()
         try:
-            # Re-verify it is not already in cache
+            # Re-verify it is not already in cache (without polluting user hit/miss stats)
             if self.cachemind:
-                hit, _, _, _, _ = self.cachemind.lookup(predicted_query)
+                hit, _, _, _, _ = self.cachemind.lookup(predicted_query, record_stats=False)
                 if hit:
                     return
 
@@ -450,9 +486,9 @@ class PredictivePrefetchEngine:
     def get_stats(self) -> Dict[str, Any]:
         """Return full telemetry metrics and Markov chain overview."""
         with self._lock:
-            total_preds = self.metrics["predictions_made"]
+            completed_preds = self.metrics["prefetches_completed"]
             p_hits = self.metrics["prefetch_hits"]
-            accuracy = round((p_hits / total_preds * 100.0), 2) if total_preds > 0 else 0.0
+            accuracy = round(min(100.0, (p_hits / completed_preds * 100.0)), 2) if completed_preds > 0 else 0.0
 
             # Count total transitions in graph
             distinct_pairs = sum(len(dest) for dest in self._transitions.values())

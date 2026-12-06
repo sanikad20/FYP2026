@@ -21,7 +21,7 @@ const AdminLogin = () => {
         if (user?.role === "super_admin") {
           navigate("/super-admin", { replace: true });
         } else if (user?.role === "admin") {
-          navigate("/", { replace: true });
+          navigate("/admin", { replace: true });
         }
       })
       .catch(() => {
@@ -41,7 +41,7 @@ const AdminLogin = () => {
       }
       setPassword("");
       toast.success(`Signed in as ${user.role} (${user.username}).`);
-      navigate(user.role === "super_admin" ? "/super-admin" : "/", { replace: true });
+      navigate(user.role === "super_admin" ? "/super-admin" : "/admin", { replace: true });
     } catch (error) {
       const msg = error instanceof Error ? error.message : "Administrator login failed.";
       setErrorMessage(msg);

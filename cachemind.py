@@ -275,7 +275,7 @@ class CacheMind:
     # ─────────────────────────────────────────────────────────────────────────
 
     def lookup(
-        self, query: str
+        self, query: str, record_stats: bool = True
     ) -> Tuple[bool, Optional[Dict[str, Any]], float, float, Optional[str]]:
         """
         Look up a query in the semantic cache.
@@ -296,13 +296,14 @@ class CacheMind:
 
         if not entries_map or not vectors_map:
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            self._record_event(
-                event_type="MISS",
-                query=query_str,
-                matched_query=None,
-                similarity=0.0,
-                latency_ms=latency_ms,
-            )
+            if record_stats:
+                self._record_event(
+                    event_type="MISS",
+                    query=query_str,
+                    matched_query=None,
+                    similarity=0.0,
+                    latency_ms=latency_ms,
+                )
             return False, None, 0.0, latency_ms, None
 
         # 3. Compute cosine similarity across all cached vectors (vectorized)
@@ -323,13 +324,14 @@ class CacheMind:
             self._delete_entry(best_id)
             self._increment_stat("total_expired_purges", 1)
             latency_ms = (time.perf_counter() - start_time) * 1000.0
-            self._record_event(
-                event_type="MISS",
-                query=query_str,
-                matched_query=f"{matched_query} (expired)",
-                similarity=best_score,
-                latency_ms=latency_ms,
-            )
+            if record_stats:
+                self._record_event(
+                    event_type="MISS",
+                    query=query_str,
+                    matched_query=f"{matched_query} (expired)",
+                    similarity=best_score,
+                    latency_ms=latency_ms,
+                )
             return False, None, best_score, latency_ms, matched_query
 
         latency_ms = (time.perf_counter() - start_time) * 1000.0

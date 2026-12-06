@@ -824,11 +824,28 @@ ingestion_pipeline_w4 = DocumentIngestionPipeline(
 
 def _rag_answer_generator(query: str, auth_role: str = "student") -> dict:
     """
-    Secure RAG answer generator for the prefetch engine.
-    Reuses the same approved-document-only pdf_search pipeline.
-    Only PDF knowledge base queries are prefetched (no SQL/live session data).
+    Secure answer generator for the prefetch engine.
+    Reuses existing campus navigation, deterministic SQL, and approved-document pdf_search pipelines.
     """
     try:
+        nav_intent = detect_navigation_intent(query)
+        if nav_intent:
+            nav_res = get_navigation(nav_intent[0], nav_intent[1])
+            if nav_res and nav_res.get("summary"):
+                return {
+                    "reply": nav_res["summary"],
+                    "navigation": nav_res.get("directions"),
+                    "prefetch_source": "navigation",
+                }
+        direct = (
+            _placements_response(query)
+            or _campus_location_response(query)
+            or _try_cutoffs_response(query)
+            or _try_programs_response(query)
+        )
+        if direct and direct.get("reply"):
+            direct["prefetch_source"] = "structured_campus"
+            return direct
         result = pdf_search(query)
         if not result or "No matching records" in result:
             return {}
@@ -2446,6 +2463,11 @@ def _campus_location_response(user_message: str):
             "map_action": {"location_id": end_loc["id"]},
         }
 
+    # If the campus navigation graph (with step-by-step reference images) recognizes this query
+    # and no verified map pin overrode it above, fall through to navigation.py.
+    if detect_navigation_intent(message):
+        return None
+
     if "tpo" in normalized_message or "training and placement office" in normalized_message:
         return {
             "reply": (
@@ -2932,8 +2954,15 @@ def chat_endpoint():
 
     chat_history = sessions[session_id]
 
-    # Week 4: record query transition for Markov chain training (before lookup)
+    # Week 4: record query transition and trigger predictive prefetching before early returns
     prefetch_engine_w4.record_user_query(session_id, user_message)
+    _user_ctx = get_current_user()
+    prefetch_engine_w4.trigger_prefetch_if_applicable(
+        current_query=user_message,
+        session_id=session_id,
+        auth_role=_user_ctx.get("role", "student") if _user_ctx else "student",
+        user_id=_user_ctx.get("id") if _user_ctx else None,
+    )
 
     direct_response = _placements_response(user_message)
     if direct_response is None:
@@ -3115,15 +3144,6 @@ def chat_endpoint():
     if verification_meta["status"] != "rejected":
         cachemind.store(user_message, response_data)
     response_data["cached"] = False
-
-    # Week 4: trigger background prefetch for predicted next queries
-    _user_ctx = get_current_user()
-    prefetch_engine_w4.trigger_prefetch_if_applicable(
-        current_query=user_message,
-        session_id=session_id,
-        auth_role=_user_ctx.get("role", "student") if _user_ctx else "student",
-        user_id=_user_ctx.get("id") if _user_ctx else None,
-    )
     return jsonify(response_data)
 
 
@@ -3173,8 +3193,15 @@ def chat_stream_endpoint():
 
     chat_history = sessions[session_id]
 
-    # Week 4: record query transition for Markov chain training (before lookup)
+    # Week 4: record query transition and trigger predictive prefetching before early returns
     prefetch_engine_w4.record_user_query(session_id, user_message)
+    _user_ctx_stream = get_current_user()
+    prefetch_engine_w4.trigger_prefetch_if_applicable(
+        current_query=user_message,
+        session_id=session_id,
+        auth_role=_user_ctx_stream.get("role", "student") if _user_ctx_stream else "student",
+        user_id=_user_ctx_stream.get("id") if _user_ctx_stream else None,
+    )
 
     direct_response = _placements_response(user_message)
     if direct_response is None:
@@ -3401,15 +3428,6 @@ def chat_stream_endpoint():
 
         if verification_meta["status"] != "rejected":
             cachemind.store(user_message, store_payload)
-
-        # Week 4: trigger background prefetch for predicted next queries
-        _user_ctx = get_current_user()
-        prefetch_engine_w4.trigger_prefetch_if_applicable(
-            current_query=user_message,
-            session_id=session_id,
-            auth_role=_user_ctx.get("role", "student") if _user_ctx else "student",
-            user_id=_user_ctx.get("id") if _user_ctx else None,
-        )
 
         yield f"data: {json.dumps(done_payload)}\n\n"
 
